@@ -49,6 +49,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"database/sql"
 	"encoding/csv"
@@ -68,6 +69,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -152,6 +154,10 @@ type WriteArgs struct {
 	CallingService *Service
 	JA4H           string
 }
+
+// shadowGateLogCount tracks total would-drop events in shadow mode (for the
+// rate-limited log line). Reset-free; monotonically increasing.
+var shadowGateLogCount uint64
 
 // String implements the Stringer interface for WriteArgs
 func (w WriteArgs) String() string {
@@ -436,6 +442,7 @@ type Configuration struct {
 	CHCertTable              string // cert/challenge table (default mcerts)
 	CHCertRefreshSeconds     int    // background refresh interval for certs (default 30)
 	UseTelemetryGate         bool   // drop telemetry from sites not approved by the allowlist
+	TelemetryGateShadow      bool   // with UseTelemetryGate: log would-be drops instead of dropping (rollout safety)
 	SiteConfigTable          string // site_configs table (default site_configs) — the site source of truth
 	SiteConfigRefreshSeconds int    // background refresh interval for the full site config (default 300 = 5 min)
 	Notify                   []Service
@@ -1639,15 +1646,66 @@ func track(c *Configuration, w *http.ResponseWriter, r *http.Request, opts *Trac
 	return trackWithArgs(c, w, r, &wargs)
 }
 
+// extractOIDFromRequest best-effort parses the tenant oid from the request
+// (JSON body "oid" field, or an "oid" query param) so the attribution gate can
+// validate it. The body is restored for downstream readers. Returns nil when no
+// valid oid is present. Fail-open on any read/parse error.
+func extractOIDFromRequest(r *http.Request) *uuid.UUID {
+	var oidStr string
+	if r.Body != nil {
+		if body, err := ioutil.ReadAll(r.Body); err == nil {
+			_ = r.Body.Close()
+			r.Body = ioutil.NopCloser(bytes.NewBuffer(body))
+			var m map[string]interface{}
+			if json.Unmarshal(body, &m) == nil {
+				oidStr = getStringValue(m["oid"])
+			}
+		}
+	}
+	if oidStr == "" {
+		oidStr = r.URL.Query().Get("oid")
+	}
+	if u, err := parseUUIDString(oidStr); err == nil && u.String() != "00000000-0000-0000-0000-000000000000" {
+		return &u
+	}
+	return nil
+}
+
 func trackWithArgs(c *Configuration, w *http.ResponseWriter, r *http.Request, wargs *WriteArgs) error {
-	// Telemetry attribution gate: drop events whose site is not an approved
-	// domain (or subdomain). Only active when the CH cert manager started and
-	// UseTelemetryGate is set; the caller still writes its normal response, so
-	// the drop is silent to the client. Defense-in-depth on top of the TLS
-	// per-SNI cert gate (an unapproved domain has no cert, so the handshake
-	// already fails).
-	if c.UseTelemetryGate && gTlsCertMgr != nil && wargs.Host != "" && !gTlsCertMgr.IsApproved(wargs.Host) {
-		return nil
+	// Populate the event's tenant oid for the attribution gate (and as a
+	// convenience for the write path). The batch layer also resolves it from the
+	// payload; this just makes it available at the gate.
+	if wargs.OrgID == nil {
+		wargs.OrgID = extractOIDFromRequest(r)
+	}
+	// Telemetry attribution gate: enforce approved tenants only. Primary key is
+	// the event's oid (must be an active site_configs row); Host is a fallback
+	// for legacy clients that don't send oid. Only active when the CH cert
+	// manager started (site cache loaded) and UseTelemetryGate is set. The
+	// caller still writes its normal response, so a drop is silent to the
+	// client. Defense-in-depth on top of the TLS per-SNI cert gate. When
+	// TelemetryGateShadow is set, would-be drops are logged (rate-limited) but
+	// NOT dropped — for a safe rollout before hard-enforcement.
+	if c.UseTelemetryGate && gTlsCertMgr != nil && gTlsCertMgr.SiteCount() > 0 {
+		var approved bool
+		var key, keyKind string
+		if wargs.OrgID != nil && wargs.OrgID.String() != "00000000-0000-0000-0000-000000000000" {
+			_, approved = gTlsCertMgr.ResolveOid(wargs.OrgID.String())
+			key, keyKind = wargs.OrgID.String(), "oid"
+		} else if wargs.Host != "" {
+			approved = gTlsCertMgr.IsApproved(wargs.Host)
+			key, keyKind = wargs.Host, "host"
+		}
+		if !approved {
+			if c.TelemetryGateShadow {
+				if n := atomic.AddUint64(&shadowGateLogCount, 1); n%1000 == 1 {
+					log.Printf("[gate:shadow] would-drop %s=%s (total_would_drop=%d) uri=%s",
+						keyKind, key, n, wargs.URI)
+				}
+			} else {
+				return nil
+			}
+		}
 	}
 	//Normalize all data TOLOWERCASE
 

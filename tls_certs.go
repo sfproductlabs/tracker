@@ -59,6 +59,7 @@ type TlsCertManager struct {
 	challenges map[string]string           // token -> keyAuthorization
 	sites      map[string]SiteConfig       // root_domain (lowercased) -> config
 	siteByTrk  map[string]SiteConfig       // tracker_host (lowercased) -> config
+	siteByOid  map[string]SiteConfig       // oid (lowercased) -> config
 	loadedAt   time.Time
 	siteLoaded time.Time
 	lastErr    error
@@ -264,6 +265,7 @@ func (m *TlsCertManager) refreshSites(ctx context.Context) error {
 	}
 	newSites := map[string]SiteConfig{}
 	newByTrk := map[string]SiteConfig{}
+	newByOid := map[string]SiteConfig{}
 	newApproved := map[string]struct{}{}
 
 	rows, err := m.conn.Query(ctx,
@@ -308,6 +310,9 @@ func (m *TlsCertManager) refreshSites(ctx context.Context) error {
 		if th != "" {
 			newByTrk[th] = s
 		}
+		if oidKey := strings.ToLower(strings.TrimSpace(s.OID)); oidKey != "" {
+			newByOid[oidKey] = s
+		}
 	}
 	rows.Close()
 	if scanErrs > 0 {
@@ -327,10 +332,34 @@ func (m *TlsCertManager) refreshSites(ctx context.Context) error {
 	m.mu.Lock()
 	m.sites = newSites
 	m.siteByTrk = newByTrk
+	m.siteByOid = newByOid
 	m.approved = newApproved
 	m.siteLoaded = time.Now()
 	m.mu.Unlock()
 	return nil
+}
+
+// ResolveOid resolves a tenant by its oid from the ~5-min site cache. Returns
+// ok=false when the oid is unknown (not an approved, active site). Cache-only —
+// no per-event CH hit.
+func (m *TlsCertManager) ResolveOid(oid string) (SiteConfig, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	o := strings.ToLower(strings.TrimSpace(oid))
+	if o == "" {
+		return SiteConfig{}, false
+	}
+	if s, ok := m.siteByOid[o]; ok {
+		return s, true
+	}
+	return SiteConfig{}, false
+}
+
+// ApprovedOidCount returns the number of distinct approved oids (diagnostics).
+func (m *TlsCertManager) ApprovedOidCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.siteByOid)
 }
 
 // GetCertificate returns the TLS cert for the SNI, or an error (no cert =>
