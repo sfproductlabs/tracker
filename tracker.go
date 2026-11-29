@@ -1586,7 +1586,12 @@ func handlePreflight(w *http.ResponseWriter, r *http.Request, allowOrigin *strin
 		writer.Header().Add("Vary", "Origin")
 	}
 	writer.Header().Set("access-control-allow-credentials", "true")
-	writer.Header().Set("access-control-allow-headers", "Authorization,Accept,User,Content-Type,X-Requested-With")
+	// Allow the tracker's own custom headers (track.js sends these) in addition to
+	// the common ones. Without them the browser rejects the request: "Request
+	// header field X-SFPL-* is not allowed by Access-Control-Allow-Headers".
+	allowHeaders := "Authorization,Accept,User,Content-Type,X-Requested-With," +
+		"X-SFPL-Tracker-Host,X-SFPL-Site-Host,X-SFPL-Domain-Key,X-SFPL-Strict-Domain,X-SFPL-Require-Domain-Key"
+	writer.Header().Set("access-control-allow-headers", allowHeaders)
 	writer.Header().Set("access-control-allow-methods", "GET,POST,HEAD,PUT,DELETE,OPTIONS")
 	writer.Header().Set("access-control-max-age", "1728000")
 	writer.WriteHeader(http.StatusOK)
