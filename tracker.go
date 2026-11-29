@@ -907,7 +907,7 @@ func main() {
 
 		if r.Method == http.MethodOptions {
 			//Lets just allow requests to this endpoint
-			handlePreflight(&w, &configuration.AllowOrigin)
+			handlePreflight(&w, r, &configuration.AllowOrigin)
 			return
 		}
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -1070,7 +1070,7 @@ func main() {
 		http.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 			if !configuration.IgnoreProxyOptions && r.Method == http.MethodOptions {
 				//Lets just allow requests to this endpoint
-				handlePreflight(&w, &configuration.AllowOrigin)
+				handlePreflight(&w, r, &configuration.AllowOrigin)
 				return
 			}
 			//TODO: Check certificate in cookie
@@ -1101,20 +1101,20 @@ func main() {
 	http.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		json, _ := json.Marshal([2]KeyValue{KeyValue{Key: "client", Value: getIP(r)}, KeyValue{Key: "conns", Value: configuration.MaximumConnections - len(connc)}})
 		w.WriteHeader(http.StatusOK)
-		w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+		w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(json)
 	})
 
 	//////////////////////////////////////// PING PONG TEST ROUTE
 	http.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+		w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 		w.Write([]byte(PONG))
 	})
 
 	//////////////////////////////////////// CLEAR ROUTE
 	http.HandleFunc("/clear", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+		w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 		w.Header().Set("clear-site-data", "\"*\"")
 		w.Write([]byte("OK"))
 	})
@@ -1141,7 +1141,7 @@ func main() {
 		case <-connc:
 			track(&configuration, &w, r, nil)
 			w.Header().Set("content-type", "image/gif")
-			w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+			w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 			w.Write(TRACKING_GIF)
 			connc <- struct{}{}
 		default:
@@ -1157,13 +1157,13 @@ func main() {
 	http.HandleFunc("/tr/"+apiVersion+"/tr/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			//Lets just allow requests to this endpoint
-			handlePreflight(&w, &configuration.AllowOrigin)
+			handlePreflight(&w, r, &configuration.AllowOrigin)
 			return
 		} else {
 			select {
 			case <-connc:
 				track(&configuration, &w, r, nil)
-				w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+				w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 				w.WriteHeader(http.StatusOK)
 				connc <- struct{}{}
 			default:
@@ -1183,13 +1183,13 @@ func main() {
 	http.HandleFunc("/tr/"+apiVersion+"/ltv/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			//Lets just allow requests to this endpoint
-			handlePreflight(&w, &configuration.AllowOrigin)
+			handlePreflight(&w, r, &configuration.AllowOrigin)
 			return
 		} else {
 			select {
 			case <-connc:
 				ltv(&configuration, &w, r)
-				w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+				w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 				w.WriteHeader(http.StatusOK)
 				connc <- struct{}{}
 			default:
@@ -1204,7 +1204,7 @@ func main() {
 	http.HandleFunc("/tr/"+apiVersion+"/str/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			//Lets just allow requests to this endpoint
-			handlePreflight(&w, &configuration.AllowOrigin)
+			handlePreflight(&w, r, &configuration.AllowOrigin)
 			return
 		} else {
 			select {
@@ -1220,7 +1220,7 @@ func main() {
 				}
 				trackWithArgs(&configuration, &w, r, &wargs)
 				w.WriteHeader(http.StatusOK)
-				w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+				w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 				json, _ := json.Marshal(wargs.EventID)
 				w.Header().Set("Content-Type", "application/json")
 				w.Write(json)
@@ -1409,14 +1409,14 @@ func main() {
 	ctr.HandleFunc("/tr/"+apiVersion+"/ppi/{action}", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			//Lets just allow requests to this endpoint
-			handlePreflight(&w, &configuration.AllowOrigin)
+			handlePreflight(&w, r, &configuration.AllowOrigin)
 			return
 		} else {
 			select {
 			case <-connc:
 				params := mux.Vars(r)
 				sargs := ServiceArgs{}
-				w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+				w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 				switch params["action"] {
 				case "agree": //agreements
 					if r.Method == http.MethodPost {
@@ -1450,7 +1450,7 @@ func main() {
 	//////////////////////////////////////// Redirect API Route & Functions
 	rtr := mux.NewRouter()
 	rtr.HandleFunc("/tr/"+apiVersion+"/rpi/{_dummy:.*}", func(w http.ResponseWriter, r *http.Request) {
-		handlePreflight(&w, &configuration.AllowOrigin)
+		handlePreflight(&w, r, &configuration.AllowOrigin)
 	}).Methods("OPTIONS")
 	rtr.HandleFunc("/tr/"+apiVersion+"/rpi/redirects/{uid}/{password}/{host}", func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -1460,7 +1460,7 @@ func main() {
 				ServiceType: SVC_GET_REDIRECTS,
 				Values:      &params,
 			}
-			w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+			w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 			if err = serveWithArgs(&configuration, &w, r, &sargs); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				w.Write([]byte(err.Error()))
@@ -1479,7 +1479,7 @@ func main() {
 				ServiceType: SVC_POST_REDIRECT,
 				Values:      &params,
 			}
-			w.Header().Set("access-control-allow-origin", configuration.AllowOrigin)
+			w.Header().Set("access-control-allow-origin", corsAllowOrigin(r, configuration.AllowOrigin))
 			if err = serveWithArgs(&configuration, &w, r, &sargs); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				w.Write([]byte(err.Error()))
@@ -1564,12 +1564,30 @@ func main() {
 
 }
 
-func handlePreflight(w *http.ResponseWriter, allowOrigin *string) {
+// corsAllowOrigin returns the value for the Access-Control-Allow-Origin header.
+// A credentialed CORS response (access-control-allow-credentials: true) MUST NOT
+// use the "*" wildcard — the browser rejects it and reports missing allow
+// headers. So when a specific Origin is present we echo it back (with the
+// Vary: Origin header so caches don't leak one origin's header to another);
+// otherwise we fall back to the configured value (default "*").
+func corsAllowOrigin(r *http.Request, fallback string) string {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return fallback
+	}
+	return origin
+}
+
+func handlePreflight(w *http.ResponseWriter, r *http.Request, allowOrigin *string) {
 	writer := *w
-	writer.Header().Set("access-control-allow-origin", *allowOrigin)
+	ao := corsAllowOrigin(r, *allowOrigin)
+	writer.Header().Set("access-control-allow-origin", ao)
+	if ao != "*" {
+		writer.Header().Add("Vary", "Origin")
+	}
 	writer.Header().Set("access-control-allow-credentials", "true")
-	writer.Header().Set("access-control-allow-headers", "Authorization,Accept,User")
-	writer.Header().Set("access-control-allow-methods", "GET,POST,HEAD,PUT,DELETE")
+	writer.Header().Set("access-control-allow-headers", "Authorization,Accept,User,Content-Type,X-Requested-With")
+	writer.Header().Set("access-control-allow-methods", "GET,POST,HEAD,PUT,DELETE,OPTIONS")
 	writer.Header().Set("access-control-max-age", "1728000")
 	writer.WriteHeader(http.StatusOK)
 }
