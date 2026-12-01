@@ -657,6 +657,9 @@ func main() {
 	//////////////////////////////////////// SETUP CONFIG VARIABLES
 	fmt.Println("Trusted domains: ", configuration.Domains)
 	apiVersion = "v" + strconv.Itoa(configuration.ApiVersion)
+	// Static file server (shared by the pub/img/sfpl-cmp.js routes). Declared
+	// early so route handlers registered below can reference it.
+	fs := http.FileServer(http.Dir(configuration.StaticDirectory))
 	//LetsEncrypt needs 443 & 80, So only override if possible
 	proxyPort := ":http"
 	if configuration.UseLocalTLS && configuration.ProxyPort != "" {
@@ -998,6 +1001,11 @@ func main() {
 			contentResolveHandler(w, r)
 			return
 		}
+		// Component A/B/Z bandit route (v2) — same guard (ch nodes have no nginx shim).
+		if r.URL.Path == "/tr/"+apiVersion+"/components/resolve" {
+			componentsResolveHandler(w, r)
+			return
+		}
 		select {
 		case <-connc:
 			if apiProxy != nil {
@@ -1121,7 +1129,8 @@ func main() {
 
 	//////////////////////////////////////// STATIC CONTENT ROUTE
 	fmt.Println("Serving static content in:", configuration.StaticDirectory)
-	fs := http.FileServer(http.Dir(configuration.StaticDirectory))
+	// fs is declared above (before the component-route handlers) so the
+	// /sfpl-cmp.js handler can reference it. (kept for the pub/img routes too.)
 	pubSlug := "/tr/" + apiVersion + "/pub/"
 	http.HandleFunc(pubSlug, func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -1178,6 +1187,17 @@ func main() {
 	// Serves the canonical CMS content from the CDN + CH when x-1 is down. The
 	// secops/actgreen content routers try x-1 first, then this route.
 	http.HandleFunc("/tr/"+apiVersion+"/content/resolve/", contentResolveHandler)
+
+	//////////////////////////////////////// Component A/B/Z Bandit Delivery (v2)
+	// Serves component variants from the CDN when x-1 is down. The sfpl-cmp.js
+	// SDK (served below) fetches this for JS-only sites; SSR sites use x-1.
+	http.HandleFunc("/tr/"+apiVersion+"/components/resolve", componentsResolveHandler)
+	http.HandleFunc("/tr/"+apiVersion+"/sfpl-cmp.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		http.StripPrefix("/tr/"+apiVersion+"/", fs).ServeHTTP(w, r)
+	})
 
 	//////////////////////////////////////// Track Lifetime Value
 	http.HandleFunc("/tr/"+apiVersion+"/ltv/", func(w http.ResponseWriter, r *http.Request) {
