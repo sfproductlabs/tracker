@@ -1,60 +1,57 @@
 /**
- * SF Product Labs Tracker (v2) — Unified Client Telemetry, Client Bandit & Headless CMS SDK
+ * tr.js — Universal Multi-Tenant Telemetry, Heatmap, Bandit & Component Attribution SDK
  * https://github.com/sfproductlabs/tracker
  *
- * Self-contained proforma tracking & decision script. Zero external dependencies.
+ * Single zero-dependency script served from `https://tr.<tenant>/tr.js` (or `/tr/v1/tr.js`).
+ * Works identically across SSR MPA sites (Jinja/FastAPI), Next.js/React SPAs, and static pages
+ * with zero hardcoded tenant OIDs or domains.
  *
- * Capabilities:
- *   1. Real-Time Telemetry: Captures page views, SPA route transitions, clicks, UTM & ad-click
- *      attribution (gclid, fbclid, msclkid), paid campaign cookies (mcid, arm_id, xid),
- *      timezone, locale, device/OS, viewport, and post-login identity (uid, oid).
- *      Streams via WebSocket (/tr/v1/ws) with automatic REST (/tr/v1/tr/) + sendBeacon fallback.
- *   2. Client-Driven Thompson Sampling Bandit (/v1/client-bandit/{oid}/...):
- *      - Namespace-isolated sticky assignment (_sfpl_exp_<xid>) so on-site experiments never
- *        clobber upstream paid-ad attribution cookies (mcid, arm_id).
- *      - Decoupled decision vs. viewport impression tracking via IntersectionObserver (threshold 0.25)
- *        to prevent pre-fetch / unrendered slot skew.
- *      - Auto-hydrates declarative DOM slots ([data-sfpl-xid="<xid>"]) and syncs conversion/revenue
- *        events back to the Thompson Sampling posterior loop.
- *   3. Multi-Tenant Path-Agnostic Headless Bandit CMS (/v1/cms/{oid}/...):
- *      - Auto-resolves content routes under any tenant routePrefix (/articles, /blog, /resources)
- *        into [data-sfpl-cms-root] with 120ms anti-CLS timeout protection.
- *      - Supports ?preview_arm=<arm_id> for staged challenger review without skewing posteriors.
- *      - Tracks CloudFront CNAME video playback milestones and first-party CTA conversions.
- *
- * Usage:
- *   <script>
- *     window._sfpl = {
- *       oid: '95d71e68-5e66-11f0-abf1-1e1480865e16',
- *       org: 'default',                             // Sub-tenant project slug (e.g. 'climate-action')
- *       domainKey: 'sfpl_dk_...',                   // Wildcard domain key (*.yourdomain.com)
- *       trackerHost: 'tr.yourdomain.com',           // Explicit tracker CNAME host for hhash filtering
- *       trackerUrl: 'https://tr.yourdomain.com',
- *       wsUrl: 'wss://tr.yourdomain.com/tr/v1/ws',
- *       apiUrl: 'https://api.yourdomain.com',       // Enables Client Bandit & Headless CMS
- *       routePrefix: '/articles',                   // Optional CMS route prefix
- *       cookieDomain: '.yourdomain.com'             // Optional apex cookie domain override
- *     };
- *   </script>
- *   <script src="track.js"></script>
- *   <script>
- *     // Fire telemetry + bandit reward event:
- *     track({ ename: 'signup', etyp: 'conversion', score: 1 });
- *
- *     // Request an on-site Thompson Sampling decision imperatively:
- *     track.decide('hero_value_prop_v1').then(d => console.log(d.selected_arm_id, d.payload));
- *
- *     // Resolve a Headless Bandit CMS article imperatively:
- *     track.resolveCms({ path: location.pathname });
- *   </script>
+ * Features:
+ *   1. Auto-discovers tracker origin from `window._sfpl`, `data-tracker-host`, or script `src`.
+ *   2. Persists RFC-4122 UUID `vid`, 30-min rolling `sid`, `uid`, `oid`, `org`, UTMs, click IDs
+ *      (`gclid`, `fbclid`, `msclkid`), CMS params, and component decisions (`cid` / `component_id`)
+ *      in BOTH `localStorage` and shared root-domain 1st-party cookies (never polluting URLs with `?sfpl_cmp=`).
+ *   3. Attaches stored `cid` (`component_id`), `components`, and `client_experiments` to EVERY event,
+ *      plus `bandit_targets` so Go tracker writes impressions/clicks/conversions/purchases directly
+ *      into `sfpla.bandit_events`.
+ *   4. Scroll depth (`max_scroll_pct`), active dwell (`active_ms`), rage-click detection (`rage: 1`),
+ *      and normalized viewport click-heatmap coordinates (`x`, `y`, `vx`, `vy`, `firsttext`, `el_id`, `href`).
+ *   5. Client Bandit (`track.decide`) + Headless Bandit CMS (`track.resolveCms`) + SPA route tracking.
  */
 (function (window, document) {
   'use strict';
+  if (!window || !document) return;
 
-  const TRACKER_VERSION = 2;
+  // Prevent double-initialization if loaded twice; still drain any queued calls.
+  if (window.__SFPL_TR_LOADED__ && typeof window.track === 'function' && window.track.__unified) {
+    return;
+  }
 
-  // ─── Cookie Names (override via window._sfpl.cookies) ───────────────────────
-  const C = Object.assign({
+  var TRACKER_VERSION = 3;
+  var VISITOR_EXPIRY = 99999; // days
+  var COOKIE_EXPIRY = 30;     // days for attribution & sticky experiment state
+  var SESSION_DAYS = 1;       // 1 day cookie max-age for sid (30m idle rotation)
+  var DEFAULT_SESSION_TIMEOUT = 30 * 60 * 1000;
+  var DEFAULT_CMS_TIMEOUT_MS = 1800;
+
+  var currentScript = document.currentScript || (function () {
+    var scripts = document.querySelectorAll('script[src*="/tr.js"]');
+    return scripts.length ? scripts[scripts.length - 1] : null;
+  })();
+
+  var preQueue = [];
+  if (typeof window.track === 'function' && Array.isArray(window.track.q)) {
+    preQueue = preQueue.concat(window.track.q);
+  }
+  if (Array.isArray(window._sfplQueue)) {
+    preQueue = preQueue.concat(window._sfplQueue);
+    window._sfplQueue = [];
+  }
+
+  var cfg = window._sfpl || {};
+  var ds = (currentScript && currentScript.dataset) || {};
+
+  var C = Object.assign({
     VISITOR:     'vid',
     SESSION:     'sid',
     USER:        'uid',
@@ -63,6 +60,7 @@
     AUTH:        'jwt',
     REFERRAL:    'ref',
     LAST_ACTIVE: 'la',
+    COMPONENT:   'cid',
     EXPERIMENT:  'xid',
     VER:         'ver',
     ARM_ID:      'arm_id',
@@ -75,673 +73,954 @@
     TERM:        'term',
     DEVICE:      'device',
     OS:          'os',
-    QPS:         'qps',
-  }, window._sfpl?.cookies || {});
+    QPS:         'qps'
+  }, cfg.cookies || {});
 
-  // ─── Config ─────────────────────────────────────────────────────────────────
-  const cfg = window._sfpl || {};
-  const TRACKER_URL = (cfg.trackerUrl || '').replace(/\/+$/, '');
-  const WS_URL = cfg.wsUrl || (TRACKER_URL ? TRACKER_URL.replace(/^http/, 'ws') + '/tr/v1/ws' : '');
-  const API_URL = (cfg.apiUrl || '').replace(/\/+$/, '');
-  const API_V1 = API_URL ? (API_URL.endsWith('/v1') ? API_URL : API_URL + '/v1') : '';
-  const ROUTE_PREFIX = '/' + (cfg.routePrefix || '/articles').replace(/^\/+|\/+$/g, '');
-  const SESSION_TIMEOUT = Number(cfg.sessionTimeout) || 1800000; // 30 min
-  const COOKIE_EXPIRY = Number(cfg.cookieExpiryDays) || 30;      // days for attribution cookies
-  const VISITOR_EXPIRY = 99999;
-  const CMS_TIMEOUT_MS = Number(cfg.cmsTimeoutMs) || 1800;       // network abort guard for CMS resolve
-  const DOMAIN_KEY = String(cfg.domainKey || cfg.dkey || '').trim();
+  var QP_COOKIES = ['cid', 'xid', 'ver', 'arm_id', 'mcid', 'aff', 'source', 'medium', 'campaign', 'content', 'term'];
+  var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  var COMPONENTS_LS_KEY = 'sfpl_components';
+  var COMPONENTS_COOKIE = '_sfpl_cmp';
+  var COMPONENT_TTL_MS = COOKIE_EXPIRY * 86400 * 1000;
+
+  function trimSlash(s) {
+    return String(s || '').trim().replace(/\/+$/, '');
+  }
 
   function extractHostFromUrl(rawUrl) {
     if (!rawUrl) return '';
     try {
-      const m = String(rawUrl).trim().match(/^(?:https?|wss?):\/\/([^/?#:]+)/i);
+      var m = String(rawUrl).trim().match(/^(?:https?|wss?):\/\/([^/?#:]+)/i);
       return m && m[1] ? m[1].toLowerCase() : '';
-    } catch {
+    } catch (_) {
       return '';
     }
   }
 
-  // Active on-site bandit / CMS decisions on the current page: xid -> { arm_id, decision_id, preview_mode }
-  const activePageExperiments = {};
-  const observedImpressions = new Set();
-
-  // ─── Cookie & Storage Helpers ───────────────────────────────────────────────
   function getHostRoot() {
-    if (cfg.cookieDomain) return cfg.cookieDomain;
+    if (cfg.cookieDomain) return String(cfg.cookieDomain).replace(/^\./, '');
     try {
-      const host = (location.hostname || location.host.split(':')[0] || '').trim();
-      if (!host || host === 'localhost' || /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':')) {
-        return ''; // Do not set domain attribute on localhost or raw IP addresses
+      var host = (window.location.hostname || '').trim().toLowerCase();
+      if (!host || host === 'localhost' || !host.includes('.') || /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':')) {
+        return '';
       }
-      const parts = host.split('.').reverse();
-      return parts.length > 1 ? parts[1] + '.' + parts[0] : parts[0];
-    } catch {
+      var parts = host.split('.');
+      return parts.length >= 2 ? parts.slice(-2).join('.') : host;
+    } catch (_) {
       return '';
     }
   }
 
-  const ROOT_DOMAIN = String(cfg.rootDomain || getHostRoot().replace(/^\./, '') || 'actgreen.org').toLowerCase();
-  const TRACKER_HOST = String(
+  function resolveTrackerUrl() {
+    var explicit = trimSlash(cfg.trackerUrl || ds.trackerUrl || ds.trackerHost || '');
+    if (explicit) {
+      if (!/^https?:\/\//i.test(explicit)) explicit = 'https://' + explicit;
+      return trimSlash(explicit);
+    }
+    if (currentScript && currentScript.src) {
+      try {
+        var u = new URL(currentScript.src, window.location.href);
+        if (u.hostname && (u.hostname.indexOf('tr.') === 0 || u.origin !== window.location.origin)) {
+          return trimSlash(u.origin);
+        }
+      } catch (_) {}
+    }
+    var cmpCfg = window.__SFPL_CMP_CONFIG__;
+    if (cmpCfg && cmpCfg.tracker) {
+      return trimSlash(cmpCfg.tracker);
+    }
+    var root = getHostRoot();
+    if (root) return 'https://tr.' + root;
+    return '';
+  }
+
+  var TRACKER_URL = resolveTrackerUrl();
+  var TRACKER_HOST = String(
     cfg.trackerHost ||
     cfg.thost ||
-    extractHostFromUrl(TRACKER_URL || WS_URL) ||
-    ('tr.' + ROOT_DOMAIN)
+    ds.trackerHost ||
+    extractHostFromUrl(TRACKER_URL) ||
+    (getHostRoot() ? 'tr.' + getHostRoot() : '')
   ).toLowerCase();
 
-  function getCookie(name) {
-    if (!name) return null;
-    try {
-      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const v = document.cookie.match('(^|;)\\s*' + escaped + '\\s*=\\s*([^;]+)');
-      return v ? decodeURIComponent(v.pop()) : null;
-    } catch {
-      return null;
+  var API_URL = trimSlash(cfg.apiUrl || ds.apiUrl || '');
+  var API_V1 = API_URL ? (API_URL.slice(-3) === '/v1' ? API_URL : API_URL + '/v1') : '';
+  var WS_URL = cfg.wsUrl || (cfg.enableWs && TRACKER_URL ? TRACKER_URL.replace(/^http/i, 'ws') + '/tr/v1/ws' : '');
+  var ROUTE_PREFIX = '/' + String(cfg.routePrefix || ds.routePrefix || '/articles').replace(/^\/+|\/+$/g, '');
+  var SESSION_TIMEOUT = Number(cfg.sessionTimeout || ds.sessionTimeout) || DEFAULT_SESSION_TIMEOUT;
+  var CMS_TIMEOUT_MS = Number(cfg.cmsTimeoutMs || ds.cmsTimeoutMs) || DEFAULT_CMS_TIMEOUT_MS;
+  var DOMAIN_KEY = String(cfg.domainKey || cfg.dkey || ds.domainKey || ds.dkey || (window.__SFPL_CMP_CONFIG__ && window.__SFPL_CMP_CONFIG__.dkey) || '').trim();
+  var MANUAL_PAGEVIEW = Boolean(cfg.manualPageView || ds.manualPageview === '1' || ds.manualPageview === 'true');
+  // USA default: always OK to collect events unless a site explicitly enables `cookieDirective`
+  // (`data-cookie-directive="1"` or `window._sfpl.cookieDirective = true`) AND the visitor opts out.
+  var HAS_COOKIE_DIRECTIVE = Boolean(
+    cfg.cookieDirective ||
+    ds.cookieDirective === '1' ||
+    ds.cookieDirective === 'true'
+  );
+
+  var SKIP_PREFIXES = (function () {
+    var raw = cfg.skipPrefixes || ds.skipPrefixes || '';
+    if (Array.isArray(raw)) return raw.filter(Boolean);
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
     }
+    return [];
+  })();
+
+  function isSkippedPath(pathname) {
+    var p = pathname || window.location.pathname || '/';
+    for (var i = 0; i < SKIP_PREFIXES.length; i++) {
+      var pref = SKIP_PREFIXES[i];
+      if (p === pref || p.indexOf(pref + '/') === 0) return true;
+    }
+    return false;
   }
 
-  function setCookie(name, value, days) {
-    if (!name || value == null || value === '') return;
-    try {
-      const domain = getHostRoot();
-      const domainAttr = domain ? ';domain=' + domain : '';
-      const secure = location.protocol === 'https:' ? ';Secure' : '';
-      const expires = days ? ';expires=' + new Date(Date.now() + days * 864e5).toUTCString() : '';
-      document.cookie =
-        name + '=' + encodeURIComponent(value) + ';path=/' + domainAttr + ';SameSite=Lax' + secure + expires;
-    } catch {}
-  }
-
-  function getStickyExpArm(xid) {
-    if (!xid) return null;
-    const key = '_sfpl_exp_' + xid;
-    const fromCookie = getCookie(key);
-    if (fromCookie) return fromCookie;
-    try { return localStorage.getItem(key); } catch { return null; }
-  }
-
-  function setStickyExpArm(xid, armId, decisionId) {
-    if (!xid || !armId) return;
-    const expKey = '_sfpl_exp_' + xid;
-    const decKey = '_sfpl_dec_' + xid;
-    setCookie(expKey, armId, COOKIE_EXPIRY);
-    if (decisionId) setCookie(decKey, decisionId, COOKIE_EXPIRY);
-    try {
-      localStorage.setItem(expKey, armId);
-      if (decisionId) localStorage.setItem(decKey, decisionId);
-    } catch {}
-  }
-
-  function getStickyDecisionId(xid) {
-    if (!xid) return '';
-    const key = '_sfpl_dec_' + xid;
-    return getCookie(key) || (function () { try { return localStorage.getItem(key) || ''; } catch { return ''; } })();
-  }
-
-  // ─── UUID ───────────────────────────────────────────────────────────────────
+  // ─── UUID, Cookie & localStorage Helpers ────────────────────────────────────
   function uuid() {
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
       return crypto.randomUUID();
     }
     return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
-      const r = (Math.random() * 16) | 0;
+      var r = (Math.random() * 16) | 0;
       return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
     });
   }
 
-  // ─── Device & OS Detection ──────────────────────────────────────────────────
+  function isUuid(val) {
+    return typeof val === 'string' && UUID_RE.test(val.trim());
+  }
+
+  function lsGet(key) {
+    try { return window.localStorage.getItem(key); } catch (_) { return null; }
+  }
+
+  function lsSet(key, val) {
+    try {
+      if (val == null || val === '') window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key, String(val));
+    } catch (_) {}
+  }
+
+  function getCookie(name) {
+    if (!name) return '';
+    try {
+      var escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      var m = document.cookie.match(new RegExp('(?:^|;\\s*)' + escaped + '=([^;]*)'));
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function writeRawCookie(name, value, maxAgeSec, domain) {
+    try {
+      var secure = window.location.protocol === 'https:' ? '; Secure' : '';
+      var scope = domain ? '; domain=' + domain : '';
+      document.cookie = name + '=' + encodeURIComponent(value) + '; path=/' + scope + '; max-age=' + maxAgeSec + '; SameSite=Lax' + secure;
+    } catch (_) {}
+  }
+
+  function setCookie(name, value, days) {
+    if (!name || value == null || value === '') return;
+    var maxAge = Math.max(1, Math.round((days || COOKIE_EXPIRY) * 86400));
+    var root = getHostRoot();
+    if (root) {
+      writeRawCookie(name, '', 0, '');
+      writeRawCookie(name, String(value), maxAge, root);
+      if (getCookie(name) === String(value)) return;
+    }
+    writeRawCookie(name, String(value), maxAge, '');
+  }
+
+  function getStored(name) {
+    var fromCookie = getCookie(name);
+    if (fromCookie) {
+      lsSet('sfpl_' + name, fromCookie);
+      return fromCookie;
+    }
+    var fromLs = lsGet('sfpl_' + name) || '';
+    if (fromLs) {
+      setCookie(name, fromLs, COOKIE_EXPIRY);
+    }
+    return fromLs;
+  }
+
+  function setStored(name, value, days) {
+    if (!name || value == null || value === '') return;
+    var s = String(value);
+    setCookie(name, s, days || COOKIE_EXPIRY);
+    lsSet('sfpl_' + name, s);
+  }
+
+  // ─── Cookie Directive / Consent Control (Default = Always Allowed) ──────────
+  function isConsentAllowed() {
+    if (!HAS_COOKIE_DIRECTIVE) return true;
+    var raw = String(
+      getCookie('cookie_consent') ||
+      getCookie('CookieConsent') ||
+      lsGet('sfpl_cookie_consent') ||
+      ''
+    ).trim().toLowerCase();
+    if (raw === 'false' || raw === '0' || raw === 'denied' || raw === 'opt_out' || raw === 'declined') {
+      return false;
+    }
+    return true;
+  }
+
+  function setConsent(allowed) {
+    var ok = allowed !== false && allowed !== 'false' && allowed !== 0 && allowed !== '0';
+    var strVal = ok ? 'true' : 'false';
+    setCookie('cookie_consent', strVal, 365);
+    setCookie('CookieConsent', ok ? '1' : '0', 365);
+    lsSet('sfpl_cookie_consent', strVal);
+    if (!ok) {
+      // Clear stored tracking identifiers on explicit opt-out when directive is active
+      lsSet(COMPONENTS_LS_KEY, '');
+      lsSet('sfpl_cid', '');
+      lsSet('sfpl_vid', '');
+      lsSet('sfpl_sid', '');
+      storedComponents = {};
+      activePageExperiments = {};
+    }
+    return ok;
+  }
+
+  // ─── Visitor & Session Identity (RFC-4122 UUIDs) ────────────────────────────
+  function getOrSetVisitorId() {
+    var vid = getCookie(C.VISITOR) || lsGet('sfpl_vid') || lsGet('__tr_vid') || '';
+    if (!isUuid(vid)) {
+      vid = uuid();
+    }
+    setCookie(C.VISITOR, vid, VISITOR_EXPIRY);
+    lsSet('sfpl_vid', vid);
+    return vid;
+  }
+
+  function rotateSessionId() {
+    var sid = uuid();
+    setCookie(C.SESSION, sid, SESSION_DAYS);
+    lsSet('sfpl_sid', sid);
+    return sid;
+  }
+
+  function getSessionId() {
+    var existing = getCookie(C.SESSION) || lsGet('sfpl_sid') || '';
+    if (isUuid(existing)) {
+      setCookie(C.SESSION, existing, SESSION_DAYS);
+      lsSet('sfpl_sid', existing);
+      return existing;
+    }
+    return rotateSessionId();
+  }
+
+  function getEffectiveOid() {
+    var liveCfg = window._sfpl || {};
+    return (
+      ds.oid ||
+      liveCfg.oid ||
+      (window.__SFPL_CMP_CONFIG__ && window.__SFPL_CMP_CONFIG__.oid) ||
+      getStored(C.ORG) ||
+      ''
+    );
+  }
+
+  function getEffectiveOrg(overrideOrg) {
+    var liveCfg = window._sfpl || {};
+    return (
+      overrideOrg ||
+      liveCfg.subOrg ||
+      getCookie(C.ORG_SLUG) ||
+      getCookie('selected_org') ||
+      lsGet('sfpl_' + C.ORG_SLUG) ||
+      ds.org ||
+      liveCfg.org ||
+      (window.__SFPL_CMP_CONFIG__ && window.__SFPL_CMP_CONFIG__.site) ||
+      ''
+    );
+  }
+
+  // ─── Sticky Experiment & Component Attribution State ────────────────────────
+  var activePageExperiments = {}; // xid -> { arm_id, decision_id, cid, preview_mode, cms_path }
+  var storedComponents = {};      // cid -> { cid, xid, arm_id, decision_id, page, ts }
+  var observedImpressions = new Set();
+
+  function getStickyExpArm(xid) {
+    if (!xid) return '';
+    var key = '_sfpl_exp_' + xid;
+    return getCookie(key) || lsGet(key) || '';
+  }
+
+  function getStickyDecisionId(xid) {
+    if (!xid) return '';
+    var key = '_sfpl_dec_' + xid;
+    return getCookie(key) || lsGet(key) || '';
+  }
+
+  function setStickyExpArm(xid, armId, decisionId) {
+    if (!xid || !armId) return;
+    var expKey = '_sfpl_exp_' + xid;
+    var decKey = '_sfpl_dec_' + xid;
+    setCookie(expKey, armId, COOKIE_EXPIRY);
+    lsSet(expKey, armId);
+    if (decisionId) {
+      setCookie(decKey, decisionId, COOKIE_EXPIRY);
+      lsSet(decKey, decisionId);
+    }
+  }
+
+  function loadStoredComponents() {
+    var now = Date.now();
+    var raw = lsGet(COMPONENTS_LS_KEY);
+    var parsed = {};
+    if (raw) {
+      try { parsed = JSON.parse(raw) || {}; } catch (_) { parsed = {}; }
+    }
+    var cleaned = {};
+    var dirty = false;
+    Object.keys(parsed).forEach(function (cid) {
+      var entry = parsed[cid];
+      if (!entry || typeof entry !== 'object' || !entry.arm_id) {
+        dirty = true;
+        return;
+      }
+      if (entry.ts && now - Number(entry.ts) > COMPONENT_TTL_MS) {
+        dirty = true;
+        return;
+      }
+      cleaned[cid] = entry;
+      if (entry.xid && !activePageExperiments[entry.xid]) {
+        activePageExperiments[entry.xid] = {
+          arm_id: entry.arm_id,
+          decision_id: entry.decision_id || getStickyDecisionId(entry.xid),
+          cid: cid,
+          preview_mode: false
+        };
+      }
+    });
+    storedComponents = cleaned;
+    if (dirty) {
+      lsSet(COMPONENTS_LS_KEY, JSON.stringify(cleaned));
+    }
+    return storedComponents;
+  }
+
+  function syncComponentsCookie() {
+    var pairs = [];
+    Object.keys(storedComponents).slice(-8).forEach(function (cid) {
+      var e = storedComponents[cid];
+      if (e && e.arm_id) pairs.push(cid + ':' + e.arm_id);
+    });
+    if (pairs.length) {
+      setCookie(COMPONENTS_COOKIE, pairs.join(';'), COOKIE_EXPIRY);
+    }
+  }
+
+  function rememberComponent(cid, meta) {
+    if (!cid) return null;
+    loadStoredComponents();
+    var m = meta || {};
+    var existing = storedComponents[cid] || {};
+    var armId = m.arm_id || m.arm || existing.arm_id || '';
+    var xid = m.xid || existing.xid || '';
+    var decisionId = m.decision_id || m.dec || existing.decision_id || '';
+    if (!armId) return null;
+
+    var record = {
+      cid: String(cid),
+      xid: String(xid || ''),
+      arm_id: String(armId),
+      decision_id: String(decisionId || ''),
+      page: String(m.page || window.location.pathname || '/'),
+      ts: Date.now()
+    };
+    storedComponents[cid] = record;
+    lsSet(COMPONENTS_LS_KEY, JSON.stringify(storedComponents));
+    setStored(C.COMPONENT, cid, COOKIE_EXPIRY);
+    syncComponentsCookie();
+
+    if (xid && !m.preview_mode) {
+      setStickyExpArm(xid, armId, decisionId);
+    }
+    if (xid) {
+      activePageExperiments[xid] = {
+        arm_id: armId,
+        decision_id: decisionId,
+        cid: String(cid),
+        preview_mode: Boolean(m.preview_mode)
+      };
+    }
+    return record;
+  }
+
+  function getPrimaryComponentId() {
+    loadStoredComponents();
+    var explicit = getStored(C.COMPONENT);
+    if (explicit && storedComponents[explicit]) return explicit;
+    var latestCid = '';
+    var latestTs = -1;
+    Object.keys(storedComponents).forEach(function (cid) {
+      var ts = Number(storedComponents[cid].ts || 0);
+      if (ts >= latestTs) {
+        latestTs = ts;
+        latestCid = cid;
+      }
+    });
+    return latestCid || explicit || '';
+  }
+
+  function getComponentsSnapshot() {
+    loadStoredComponents();
+    var out = {};
+    Object.keys(storedComponents).forEach(function (cid) {
+      var e = storedComponents[cid];
+      out[cid] = {
+        arm_id: e.arm_id,
+        xid: e.xid || '',
+        decision_id: e.decision_id || ''
+      };
+    });
+    return out;
+  }
+
+  // Migrate & strip any legacy `?sfpl_cmp=` URL query param so URLs stay clean.
+  function consumeLegacyUrlCmpParam() {
+    try {
+      if (!window.location.search || window.location.search.indexOf('sfpl_cmp=') === -1) return;
+      var u = new URL(window.location.href);
+      var encoded = u.searchParams.get('sfpl_cmp');
+      if (encoded) {
+        try {
+          var decoded = JSON.parse(window.atob(encoded));
+          if (decoded && (decoded.cid || decoded.xid) && (decoded.arm || decoded.arm_id)) {
+            rememberComponent(decoded.cid || decoded.xid, {
+              xid: decoded.xid || '',
+              arm_id: decoded.arm || decoded.arm_id,
+              decision_id: decoded.dec || decoded.decision_id || ''
+            });
+          }
+        } catch (_) {}
+        u.searchParams.delete('sfpl_cmp');
+        if (window.history && typeof window.history.replaceState === 'function') {
+          window.history.replaceState(window.history.state, '', u.pathname + u.search + u.hash);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function readBootstrapCmpPayload() {
+    if (window.__SFPL_CMP__ && window.__SFPL_CMP__.components) {
+      return window.__SFPL_CMP__;
+    }
+    var el =
+      document.querySelector('script[type="application/sfpl+cmp"]') ||
+      document.querySelector('[data-sfpl-cmp-bootstrap]');
+    if (!el) return null;
+    var raw = el.getAttribute('data') || el.getAttribute('data-sfpl-cmp-bootstrap') || el.textContent || '';
+    if (!raw) return null;
+    try {
+      var parsed = JSON.parse(raw);
+      window.__SFPL_CMP__ = parsed;
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function hydrateSsrComponentBandits() {
+    var cmp = readBootstrapCmpPayload();
+    if (!cmp || !cmp.components) return;
+    if (cmp.vid && isUuid(cmp.vid) && !getCookie(C.VISITOR)) {
+      setCookie(C.VISITOR, cmp.vid, VISITOR_EXPIRY);
+      lsSet('sfpl_vid', cmp.vid);
+    }
+    Object.keys(cmp.components).forEach(function (cid) {
+      var entry = cmp.components[cid];
+      if (!entry || !entry.arm_id) return;
+      if (entry.mode === 'bot_canonical' || entry.mode === 'fallback') return;
+      rememberComponent(cid, {
+        xid: entry.xid || '',
+        arm_id: entry.arm_id,
+        decision_id: entry.decision_id || '',
+        page: window.location.pathname || '/'
+      });
+    });
+  }
+
+  // ─── Device, OS & Browser Detection ─────────────────────────────────────────
   function detectDevice() {
     try {
-      const ua = navigator.userAgent || '';
+      var ua = navigator.userAgent || '';
       if (/iPad/i.test(ua) || (/Android/i.test(ua) && !/Mobile/i.test(ua))) return 'tablet';
       if (/iPhone|iPod|Android.*Mobile|BlackBerry|IEMobile|Windows Phone/i.test(ua)) return 'mobile';
       return 'desktop';
-    } catch {
+    } catch (_) {
       return 'desktop';
     }
   }
 
   function detectOS() {
     try {
-      const ua = navigator.userAgent || '';
+      var ua = navigator.userAgent || '';
       if (/like Mac OS X/i.test(ua)) return 'ios';
       if (/Android/i.test(ua)) return 'android';
       if (/Windows/i.test(ua)) return 'windows';
-      if (/OS X|macOS/i.test(ua)) return 'macos';
+      if (/OS X|macOS|Macintosh/i.test(ua)) return 'macos';
       if (/CrOS/i.test(ua)) return 'chromeos';
       if (/Linux/i.test(ua)) return 'linux';
-      return 'unknown';
-    } catch {
-      return 'unknown';
+      return '';
+    } catch (_) {
+      return '';
     }
   }
 
-  function getOrSetVisitorId() {
-    let vid = getCookie(C.VISITOR);
-    if (!vid) {
-      try { vid = localStorage.getItem('sfpl_vid') || ''; } catch {}
+  function detectBrowser() {
+    try {
+      var ua = navigator.userAgent || '';
+      if (/Edg\//i.test(ua)) return 'edge';
+      if (/OPR\/|Opera/i.test(ua)) return 'opera';
+      if (/Firefox\//i.test(ua)) return 'firefox';
+      if (/Chrome\//i.test(ua) && !/Chromium/i.test(ua)) return 'chrome';
+      if (/Safari\//i.test(ua) && !/Chrome/i.test(ua)) return 'safari';
+      return '';
+    } catch (_) {
+      return '';
     }
-    if (!vid) {
-      vid = uuid();
-    }
-    setCookie(C.VISITOR, vid, VISITOR_EXPIRY);
-    try { localStorage.setItem('sfpl_vid', vid); } catch {}
-    return vid;
   }
 
-  function getEffectiveOid() {
-    return cfg.oid || getCookie(C.ORG) || '';
-  }
-
-  function getEffectiveOrg(overrideOrg) {
-    return (
-      overrideOrg ||
-      (typeof window !== 'undefined' && window._sfpl && window._sfpl.org) ||
-      getCookie(C.ORG_SLUG) ||
-      getCookie('selected_org') ||
-      cfg.org ||
-      ''
-    );
-  }
-
+  // ─── Transport & Bandit Target Packaging ────────────────────────────────────
   function buildTenantHeaders(extraHeaders, overrideThost, overrideDkey) {
-    const headers = Object.assign({}, extraHeaders || {});
-    const thost = overrideThost || TRACKER_HOST;
-    const shost = (window.location && window.location.hostname) || '';
-    const dkey = overrideDkey || DOMAIN_KEY;
+    var headers = Object.assign({}, extraHeaders || {});
+    var thost = overrideThost || TRACKER_HOST;
+    var shost = (window.location && window.location.hostname) || '';
+    var dkey = overrideDkey || DOMAIN_KEY;
     if (thost) headers['X-SFPL-Tracker-Host'] = thost;
     if (shost) headers['X-SFPL-Site-Host'] = shost;
     if (dkey) headers['X-SFPL-Domain-Key'] = dkey;
     return headers;
   }
 
-  // ─── WebSocket ──────────────────────────────────────────────────────────────
-  let socket;
+  var socket = null;
   function setupWebSocket() {
-    if (!WS_URL) return;
+    if (!WS_URL || socket || typeof WebSocket !== 'function') return;
     try {
       socket = new WebSocket(WS_URL);
       socket.addEventListener('close', function () {
-        setTimeout(setupWebSocket, 2000);
+        socket = null;
+        setTimeout(setupWebSocket, 3000);
       });
-    } catch {}
+    } catch (_) {}
   }
-  setupWebSocket();
 
-  // ─── Send to Go Tracker (WS + REST Fallback) ────────────────────────────────
-  function send(obj) {
-    const payload = Object.assign({}, obj);
-    if (!payload.thost && TRACKER_HOST) payload.thost = TRACKER_HOST;
-    if (!payload.shost && window.location && window.location.hostname) {
-      payload.shost = window.location.hostname;
+  var BANDIT_DIRECT_EVENTS = {
+    impression: 'view',
+    viewed: 'view',
+    click: 'engagement',
+    cta_click: 'engagement',
+    video_play: 'engagement',
+    video_complete: 'engagement'
+  };
+
+  var BANDIT_FUNNEL_EVENTS = {
+    signup: 'conversion',
+    lead: 'conversion',
+    subscribe: 'conversion',
+    conversion: 'conversion',
+    trial_start: 'conversion',
+    google_signup: 'conversion',
+    purchase: 'purchase',
+    checkout: 'purchase',
+    invoiced: 'purchase',
+    st_subscribe: 'purchase'
+  };
+
+  function collectBanditTargets(json) {
+    var enameLower = String(json.ename || '').toLowerCase();
+    var etypLower = String(json.etyp || '').toLowerCase();
+    var isFunnel =
+      enameLower in BANDIT_FUNNEL_EVENTS ||
+      etypLower === 'conversion' ||
+      etypLower === 'purchase' ||
+      etypLower === 'paid' ||
+      Number(json.revenue) > 0;
+    var isDirect =
+      json.sync_bandit === true ||
+      (Boolean(json.client_xid) && enameLower in BANDIT_DIRECT_EVENTS);
+
+    if (!isFunnel && !isDirect) return [];
+
+    var seen = {};
+    var targets = [];
+
+    function pushTarget(xid, armId, decisionId, cid, previewMode) {
+      if (!xid || !armId || previewMode) return;
+      var key = xid + '::' + armId;
+      if (seen[key]) return;
+      seen[key] = true;
+      targets.push({
+        xid: String(xid),
+        arm_id: String(armId),
+        decision_id: String(decisionId || getStickyDecisionId(xid) || ''),
+        cid: String(cid || '')
+      });
     }
+
+    if (json.client_xid) {
+      var pageExp = activePageExperiments[json.client_xid] || {};
+      pushTarget(
+        json.client_xid,
+        json.client_arm_id || pageExp.arm_id || getStickyExpArm(json.client_xid),
+        json.decision_id || pageExp.decision_id,
+        json.cid || json.component_id || pageExp.cid || '',
+        pageExp.preview_mode
+      );
+      return targets;
+    }
+
+    // Site-wide conversion / purchase: credit all active + stored component/CMS experiments!
+    if (isFunnel || json.sync_bandit === true) {
+      Object.keys(activePageExperiments).forEach(function (xid) {
+        var exp = activePageExperiments[xid];
+        if (exp) pushTarget(xid, exp.arm_id, exp.decision_id, exp.cid, exp.preview_mode);
+      });
+      Object.keys(storedComponents).forEach(function (cid) {
+        var comp = storedComponents[cid];
+        if (comp && comp.xid && comp.arm_id) {
+          pushTarget(comp.xid, comp.arm_id, comp.decision_id, cid, false);
+        }
+      });
+    }
+    return targets;
+  }
+
+  function send(obj) {
+    if (!TRACKER_URL) return;
+    var payload = Object.assign({}, obj);
+    if (!payload.thost && TRACKER_HOST) payload.thost = TRACKER_HOST;
+    if (!payload.shost && window.location && window.location.hostname) payload.shost = window.location.hostname;
     if (DOMAIN_KEY && !payload.dkey) payload.dkey = DOMAIN_KEY;
-    const jwt = payload.auth;
     delete payload.auth;
     delete payload.accesstoken;
     delete payload.accessToken;
     delete payload.refreshtoken;
     delete payload.refreshToken;
+    delete payload.sync_bandit;
+    delete payload.client_xid;
+    delete payload.client_arm_id;
 
     if (socket && socket.readyState === WebSocket.OPEN) {
       try {
         socket.send(JSON.stringify(payload));
         return;
-      } catch {}
+      } catch (_) {}
     }
-    if (TRACKER_URL) {
-      try {
-        const headers = buildTenantHeaders({ 'Content-Type': 'application/json' }, payload.thost, payload.dkey);
-        if (jwt) headers['Authorization'] = 'Bearer ' + jwt;
-        window.fetch(TRACKER_URL + '/tr/v1/tr/', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-          headers: headers,
-          keepalive: true,
-        }).catch(function () {});
-      } catch {}
-    }
+
+    try {
+      window.fetch(TRACKER_URL + '/tr/v1/tr/', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        credentials: 'omit',
+        mode: 'cors'
+      }).catch(function () {});
+    } catch (_) {}
   }
 
-  // ─── Sync Bandit Reward Events to /v1/client-bandit/{oid}/event ─────────────
-  const BANDIT_REWARD_EVENTS = {
-    impression: 'view',
-    viewed: 'view',
-    click: 'engagement',
-    cta_click: 'engagement',
-    signup: 'conversion',
-    lead: 'conversion',
-    subscribe: 'conversion',
-    conversion: 'conversion',
-    purchase: 'purchase',
-    checkout: 'purchase',
-  };
-
-  function syncBanditEventIfApplicable(json) {
-    if (!API_V1 || cfg.banditSync === false) return;
-    const oid = json.oid || getEffectiveOid();
+  // Fallback direct API sync ONLY when TRACKER_URL is absent (local API-only dev).
+  // In production, Go tracker writes directly to `sfpla.bandit_events` from `bandit_targets`.
+  function syncBanditFallbackIfNoTracker(json, targets) {
+    if (TRACKER_URL || !API_V1 || !targets || !targets.length) return;
+    var oid = json.oid || getEffectiveOid();
     if (!oid) return;
+    var enameLower = String(json.ename || 'conversion').toLowerCase();
+    var etypLower = String(json.etyp || BANDIT_FUNNEL_EVENTS[enameLower] || BANDIT_DIRECT_EVENTS[enameLower] || 'conversion').toLowerCase();
 
-    const enameLower = String(json.ename || '').toLowerCase();
-    const etypLower = String(json.etyp || '').toLowerCase();
-    const isBanditEvent =
-      json.sync_bandit === true ||
-      enameLower in BANDIT_REWARD_EVENTS ||
-      etypLower === 'conversion' ||
-      etypLower === 'purchase' ||
-      Number(json.revenue) > 0 ||
-      Number(json.score) > 0;
-
-    if (!isBanditEvent) return;
-
-    // Determine target xids: explicit json.client_xid, or all active on-site experiments on this page
-    const targetEntries = [];
-    if (json.client_xid) {
-      const xid = json.client_xid;
-      const pageExp = activePageExperiments[xid] || {};
-      targetEntries.push({
-        xid: xid,
-        arm_id: json.client_arm_id || pageExp.arm_id || getStickyExpArm(xid),
-        decision_id: json.decision_id || pageExp.decision_id || getStickyDecisionId(xid),
-        preview_mode: Boolean(pageExp.preview_mode),
-      });
-    } else {
-      Object.keys(activePageExperiments).forEach(function (xid) {
-        const pageExp = activePageExperiments[xid];
-        if (pageExp && pageExp.arm_id && !pageExp.preview_mode) {
-          targetEntries.push({
-            xid: xid,
-            arm_id: pageExp.arm_id,
-            decision_id: pageExp.decision_id || getStickyDecisionId(xid),
-            preview_mode: false,
-          });
-        }
-      });
-    }
-
-    targetEntries.forEach(function (entry) {
-      if (!entry.xid || !entry.arm_id || entry.preview_mode) return;
-      const effectiveThost = json.thost || TRACKER_HOST;
-      const effectiveShost = json.shost || (window.location && window.location.hostname) || '';
-      const effectiveDkey = json.dkey || DOMAIN_KEY || undefined;
-      const bodyStr = JSON.stringify({
-        xid: entry.xid,
-        arm_id: entry.arm_id,
-        decision_id: entry.decision_id || '',
-        vid: json.vid || getOrSetVisitorId(),
-        uid: json.uid || getCookie(C.USER) || '',
-        org: json.org || getEffectiveOrg(),
-        dkey: effectiveDkey,
-        thost: effectiveThost,
-        shost: effectiveShost,
-        ename: enameLower || 'conversion',
-        etyp: etypLower || BANDIT_REWARD_EVENTS[enameLower] || 'conversion',
-        score: Number(json.score) || 0,
-        revenue: Number(json.revenue) || 0,
-        url: json.url || window.location.href,
-        context: {
-          device: json.device || detectDevice(),
-          os: json.os || detectOS(),
-          tz: json.tz || '',
-          culture: json.culture || '',
-          source: json.source || '',
-          medium: json.medium || '',
-          campaign: json.campaign || '',
-          mcid: json.mcid || '',
-          acquisition_arm_id: json.arm_id || '',
-          thost: effectiveThost,
-          shost: effectiveShost,
-        },
-      });
-
-      const endpoint = API_V1 + '/client-bandit/' + encodeURIComponent(oid) + '/event';
+    targets.forEach(function (entry) {
       try {
-        if (
-          (etypLower === 'conversion' || etypLower === 'purchase' || enameLower === 'click') &&
-          typeof navigator !== 'undefined' &&
-          typeof navigator.sendBeacon === 'function'
-        ) {
-          navigator.sendBeacon(endpoint, new Blob([bodyStr], { type: 'application/json' }));
-          return;
-        }
-      } catch {}
-
-      try {
-        window.fetch(endpoint, {
+        window.fetch(API_V1 + '/client-bandit/' + encodeURIComponent(oid) + '/event', {
           method: 'POST',
-          headers: buildTenantHeaders({ 'Content-Type': 'application/json' }, effectiveThost, effectiveDkey),
-          body: bodyStr,
+          headers: buildTenantHeaders({ 'Content-Type': 'application/json' }, json.thost, json.dkey),
+          body: JSON.stringify({
+            xid: entry.xid,
+            arm_id: entry.arm_id,
+            decision_id: entry.decision_id || '',
+            vid: json.vid || getOrSetVisitorId(),
+            uid: json.uid || getStored(C.USER) || '',
+            org: json.org || getEffectiveOrg(),
+            ename: enameLower,
+            etyp: etypLower,
+            score: Number(json.score) || 0,
+            revenue: Number(json.revenue) || 0,
+            url: json.url || window.location.href,
+            context: {
+              cid: entry.cid || json.cid || '',
+              device: json.device || detectDevice(),
+              os: json.os || detectOS(),
+              tz: json.tz || '',
+              culture: json.culture || ''
+            }
+          }),
           keepalive: true,
+          credentials: 'omit'
         }).catch(function () {});
-      } catch {}
+      } catch (_) {}
     });
   }
 
-  // ─── State ──────────────────────────────────────────────────────────────────
-  let lastUrl = window.location.href;
-
-  // ─── Main Track Function ────────────────────────────────────────────────────
+  // ─── Core `track(params)` Function ──────────────────────────────────────────
   function track(params) {
-    params = params || {};
-    const json = Object.assign({}, params);
-
-    // 1. Parse URL query params FIRST so they populate cookies before cookie reads below.
-    //    Ensures xid, arm_id, mcid, utm_*, gclid, fbclid, msclkid are captured on first load.
     try {
-      const rawSearch =
-        (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('_sfpl_qs')) ||
-        window.location.search.substring(1) ||
-        getCookie(C.QPS) ||
-        '';
-      if (rawSearch) {
-        const search = rawSearch.replace(/^\?/, '');
-        const qps = {};
-        search.split('&').forEach(function (pair) {
-          const idx = pair.indexOf('=');
-          if (idx > 0) {
-            const rawKey = decodeURIComponent(pair.slice(0, idx));
-            const rawVal = decodeURIComponent(pair.slice(idx + 1));
-            const k = rawKey.replace(/^utm_/i, '');
-            qps[k] = rawVal;
-          }
+      if (!isConsentAllowed()) return null;
+      var input = params && typeof params === 'object' ? params : {};
+      var json = Object.assign({}, input);
+
+      loadStoredComponents();
+      consumeLegacyUrlCmpParam();
+      hydrateSsrComponentBandits();
+
+      // 1) Parse URL query params (strip utm_ prefix, persist attribution params)
+      var qps = {};
+      try {
+        new URLSearchParams(window.location.search).forEach(function (v, k) {
+          qps[k.replace(/^utm_/i, '')] = v;
         });
-        delete qps.ptyp;
-        delete qps.token;
-        delete qps.accessToken;
-        delete qps.refreshToken;
-        if (qps.type) {
-          qps.qtype = qps.type;
-          delete qps.type;
-        }
-        Object.keys(qps).forEach(function (k) {
-          if (!(k in json)) json[k] = qps[k];
-        });
-
-        if (
-          qps.xid || qps.ver != null || qps.arm_id || qps.mcid || qps.aff ||
-          qps.source || qps.medium || qps.campaign || qps.content || qps.term ||
-          qps.gclid || qps.fbclid || qps.msclkid
-        ) {
-          setCookie(C.QPS, search, COOKIE_EXPIRY);
-          if (qps.xid) setCookie(C.EXPERIMENT, qps.xid, COOKIE_EXPIRY);
-          if (qps.ver != null) setCookie(C.VER, qps.ver, COOKIE_EXPIRY);
-          if (qps.arm_id) setCookie(C.ARM_ID, qps.arm_id, COOKIE_EXPIRY);
-          if (qps.mcid) setCookie(C.MCID, qps.mcid, COOKIE_EXPIRY);
-          if (qps.aff) setCookie(C.AFF, qps.aff, COOKIE_EXPIRY);
-          if (qps.source) setCookie(C.SOURCE, qps.source, COOKIE_EXPIRY);
-          if (qps.medium) setCookie(C.MEDIUM, qps.medium, COOKIE_EXPIRY);
-          if (qps.campaign) setCookie(C.CAMPAIGN, qps.campaign, COOKIE_EXPIRY);
-          if (qps.content) setCookie(C.CONTENT, qps.content, COOKIE_EXPIRY);
-          if (qps.term) setCookie(C.TERM, qps.term, COOKIE_EXPIRY);
-          if (qps.gclid) {
-            json.gaid = qps.gclid;
-            setCookie('_ga_gclid', qps.gclid, COOKIE_EXPIRY);
-          }
-          if (qps.fbclid) {
-            json.fbid = qps.fbclid;
-            setCookie('_fbc', 'fb.1.' + Date.now() + '.' + qps.fbclid, COOKIE_EXPIRY);
-          }
-          if (qps.msclkid) {
-            json.msid = qps.msclkid;
-            setCookie('_uetmsclkid', qps.msclkid, COOKIE_EXPIRY);
-          }
-        }
-      }
-    } catch {}
-
-    // 2. History
-    json.last = params.last || getCookie(C.REFERRAL) || document.referrer;
-    json.url = params.url || window.location.href;
-    setCookie(C.REFERRAL, json.url, 1);
-
-    // 3. Campaign & Paid-Ad Attribution (from cookies)
-    const xid = getCookie(C.EXPERIMENT);
-    if (xid && !json.xid) json.xid = xid;
-    if (xid && !json.ename) json.ename = xid;
-    const ver = getCookie(C.VER);
-    if (ver != null && json.ver === undefined) json.ver = ver;
-    const armId = getCookie(C.ARM_ID);
-    if (armId && !json.arm_id) json.arm_id = armId;
-    const mcid = getCookie(C.MCID);
-    if (mcid && !json.mcid) json.mcid = mcid;
-    const aff = getCookie(C.AFF);
-    if (aff && !json.aff) json.aff = aff;
-
-    // 4. UTM Attribution (from persisted cookies)
-    const src = getCookie(C.SOURCE);
-    if (src && !json.source) json.source = src;
-    const med = getCookie(C.MEDIUM);
-    if (med && !json.medium) json.medium = med;
-    const camp = getCookie(C.CAMPAIGN);
-    if (camp && !json.campaign) json.campaign = camp;
-    const cont = getCookie(C.CONTENT);
-    if (cont && !json.content) json.content = cont;
-    const trm = getCookie(C.TERM);
-    if (trm && !json.term) json.term = trm;
-
-    // 5. Ad Network Click IDs (GA, Meta, Microsoft)
-    const gclid = getCookie('_ga_gclid');
-    if (gclid && !json.gaid) json.gaid = gclid;
-    const ga = getCookie('_ga');
-    if (ga && !json.gaid) json.gaid = ga;
-    const fbc = getCookie('_fbc');
-    if (fbc && !json.fbid) json.fbid = fbc;
-    const fbp = getCookie('_fbp');
-    if (fbp && !json.fbid) json.fbid = fbp;
-    const ms = getCookie('_uetmsclkid') || getCookie('MUID');
-    if (ms && !json.msid) json.msid = ms;
-
-    // 5b. CMS/Content-Bandit Tracking (from the server-injected tracking block).
-    // The SSR content router injects a hidden <script type="application/sfpl+cms-tracking"
-    // data="{...}"> carrying the §3 tracking JSON (xid, arm_id, ver, params). These are
-    // the content-bandit attribution fields. They only fill in fields NOT already set by
-    // the URL params (the ad's landing URL) or the cookies — the URL is the more specific,
-    // just-in-time signal and is never overridden. The params are merged (existing
-    // params + CMS decision params + URL params; URL params win).
-    try {
-      const cmsEl = document.querySelector('script[type="application/sfpl+cms-tracking"]');
-      if (cmsEl) {
-        const cmsRaw = cmsEl.getAttribute('data');
-        if (cmsRaw) {
-          const cms = JSON.parse(cmsRaw);
-          if (cms.xid && !json.xid) json.xid = cms.xid;
-          if (cms.arm_id && !json.content) json.content = cms.arm_id;
-          if (cms.ver != null && json.ver === undefined) json.ver = cms.ver;
-          // Merge params: existing + CMS decision params + URL (ad) params (URL wins).
-          const urlParams = {};
-          try {
-            const q = new URLSearchParams(window.location.search);
-            ['mcid', 'arm_id', 'xid', 'acquisition_arm_id', 'content', 'ver', 'dkey', 'decision_id'].forEach((k) => {
-              const v = q.get(k);
-              if (v) urlParams[k] = v;
-            });
-          } catch {}
-          let cmsParams = {};
-          try { cmsParams = (typeof cms.params === 'string') ? (JSON.parse(cms.params) || {}) : (cms.params || {}); } catch { cmsParams = {}; }
-          const merged = Object.assign({}, json.params || {}, cmsParams, urlParams);
-          if (Object.keys(merged).length) json.params = merged;
-        }
-      }
-    } catch {}
-
-    // 6. Session & AFK
-    const now = Date.now();
-    const inactive = now - Number(getCookie(C.LAST_ACTIVE) || now);
-    setCookie(C.LAST_ACTIVE, now, VISITOR_EXPIRY);
-    const sid = getCookie(C.SESSION);
-    if (inactive > 0 && inactive < SESSION_TIMEOUT && sid) {
-      json.sid = sid;
-    } else {
-      json.sid = uuid();
-      setCookie(C.SESSION, json.sid, 1);
-    }
-    json.afk = Math.max(0, inactive);
-
-    // 7. User & Tenant Organization (cookie takes precedence over window._sfpl.oid / org)
-    const uid = getCookie(C.USER) || cfg.uid;
-    if (uid && !json.uid) json.uid = uid;
-    const oid = getCookie(C.ORG) || cfg.oid;
-    if (oid && !json.oid) json.oid = oid;
-    const orgSlug = getEffectiveOrg(json.org);
-    if (orgSlug && !json.org) json.org = orgSlug;
-
-    // 7b. Explicit Tracker Host (e.g. tr.actgreen.org), Site Host, and Wildcard Domain Key
-    if (!json.thost && TRACKER_HOST) json.thost = TRACKER_HOST;
-    if (!json.shost && window.location && window.location.hostname) {
-      json.shost = window.location.hostname;
-    }
-    if (DOMAIN_KEY && !json.dkey) json.dkey = DOMAIN_KEY;
-
-    // 8. Timezone (IANA) & Culture (locale) — sent on every frame
-    try { json.tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { json.tz = 'UTC'; }
-    try { json.culture = navigator.language || 'en-US'; } catch { json.culture = 'en-US'; }
-
-    // 9. Device, OS & Viewport
-    json.device = detectDevice();
-    json.os = detectOS();
-    setCookie(C.DEVICE, json.device, COOKIE_EXPIRY);
-    setCookie(C.OS, json.os, COOKIE_EXPIRY);
-    json.w = window.innerWidth || document.documentElement?.clientWidth || 1024;
-    json.h = window.innerHeight || document.documentElement?.clientHeight || 768;
-
-    // 10. Visitor ID
-    json.vid = getCookie(C.VISITOR);
-    if (!json.vid) {
-      json.vid = json.sid;
-      setCookie(C.VISITOR, json.vid, VISITOR_EXPIRY);
-    }
-
-    // 11. Auth & Release Metadata
-    const jwt = getCookie(C.AUTH);
-    if (jwt) json.auth = jwt;
-    json.tv = TRACKER_VERSION;
-    if (cfg.app && !json.app) json.app = cfg.app;
-    if (cfg.rel && !json.rel) json.rel = String(cfg.rel);
-
-    // 12. Attach active on-site Client Bandit / Headless CMS context into params without clobbering top-level xid
-    if (Object.keys(activePageExperiments).length > 0) {
-      json.params = Object.assign({}, json.params || {}, {
-        client_experiments: activePageExperiments,
+      } catch (_) {}
+      ['ptyp', 'token', 'accessToken', 'refreshToken', 'sfpl_cmp'].forEach(function (k) { delete qps[k]; });
+      if (qps.v && qps.ver === undefined) qps.ver = qps.v;
+      if (qps.type) { qps.qtype = qps.type; delete qps.type; }
+      Object.keys(qps).forEach(function (k) {
+        if (!(k in json)) json[k] = qps[k];
       });
-    }
+      QP_COOKIES.forEach(function (k) {
+        if (qps[k] != null && qps[k] !== '') setStored(k, qps[k], COOKIE_EXPIRY);
+      });
+      if (qps.gclid) { json.gaid = qps.gclid; setStored('_ga_gclid', qps.gclid, COOKIE_EXPIRY); }
+      if (qps.fbclid) { json.fbid = qps.fbclid; setStored('_fbc', 'fb.1.' + Date.now() + '.' + qps.fbclid, COOKIE_EXPIRY); }
+      if (qps.msclkid) { json.msid = qps.msclkid; setStored('_uetmsclkid', qps.msclkid, COOKIE_EXPIRY); }
 
-    // Shorten
-    if (json.direction) {
-      json.dir = json.direction;
-      delete json.direction;
-    }
-
-    // Send to Go Tracker
-    if (json.first) send(Object.assign({}, json, { ename: 'visited', etyp: 'session' }));
-    send(json);
-
-    // Mirror conversion / engagement / impression rewards to Client Bandit API if active
-    syncBanditEventIfApplicable(json);
-
-    return json;
-  }
-
-  // ─── Client-Driven Bandit Decision Helper (track.decide) ────────────────────
-  /**
-   * Request a sticky Thompson Sampling decision for an on-site experiment `xid`
-   * and optionally hydrate a target DOM slot + observe viewport impression.
-   *
-   * @param {string} xid - Experiment ID (e.g. 'hero_value_prop_v1')
-   * @param {object} [options]
-   * @param {string} [options.oid] - Override tenant OID
-   * @param {string} [options.targetSelector] - DOM selector to hydrate with payload fields
-   * @param {Array}  [options.candidateArms] - Optional inline candidate arms to auto-register
-   * @param {boolean} [options.sticky=true] - Enforce sticky visitor assignment
-   * @param {boolean} [options.forceResample=false] - Force a new Thompson draw
-   * @param {boolean} [options.recordImpression=false] - Record impression immediately instead of waiting for viewport
-   * @param {object} [options.context] - Custom context attributes
-   */
-  async function decide(xid, options) {
-    options = options || {};
-    const oid = options.oid || getEffectiveOid();
-    if (!API_V1 || !oid || !xid) return null;
-
-    const vid = getOrSetVisitorId();
-    const effectiveThost = options.thost || TRACKER_HOST;
-    const effectiveShost = (window.location && window.location.hostname) || '';
-    const effectiveDkey = options.dkey || DOMAIN_KEY || undefined;
-    const body = {
-      xid: xid,
-      vid: vid,
-      uid: getCookie(C.USER) || cfg.uid || '',
-      org: getEffectiveOrg(options.org),
-      dkey: effectiveDkey,
-      thost: effectiveThost,
-      shost: effectiveShost,
-      sticky: options.sticky !== false,
-      force_resample: Boolean(options.forceResample),
-      record_impression: Boolean(options.recordImpression),
-      candidate_arms: options.candidateArms || undefined,
-      context: Object.assign(
-        {
-          device: detectDevice(),
-          os: detectOS(),
-          tz: (function () { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return ''; } })(),
-          culture: navigator.language || '',
-          url: window.location.href,
-          path: window.location.pathname,
-          source: getCookie(C.SOURCE) || '',
-          medium: getCookie(C.MEDIUM) || '',
-          campaign: getCookie(C.CAMPAIGN) || '',
-          mcid: getCookie(C.MCID) || '',
-          thost: effectiveThost,
-          shost: effectiveShost,
-        },
-        options.context || {}
-      ),
-    };
-
-    try {
-      const res = await window.fetch(
-        API_V1 + '/client-bandit/' + encodeURIComponent(oid) + '/decide',
-        {
-          method: 'POST',
-          headers: buildTenantHeaders({ 'Content-Type': 'application/json' }, effectiveThost, effectiveDkey),
-          body: JSON.stringify(body),
-        }
-      );
-      if (!res.ok) return null;
-      const decision = await res.json();
-      if (!decision || !decision.selected_arm_id) return decision;
-
-      // Persist namespace-isolated sticky cookie (_sfpl_exp_<xid>) so paid-ad cookies stay untouched
-      setStickyExpArm(xid, decision.selected_arm_id, decision.decision_id);
-      activePageExperiments[xid] = {
-        arm_id: decision.selected_arm_id,
-        decision_id: decision.decision_id || '',
-        preview_mode: false,
-      };
-
-      // Hydrate DOM slot if present
-      const selector = options.targetSelector || '[data-sfpl-xid="' + xid + '"]';
-      const slotEl = document.querySelector(selector);
-      if (slotEl && decision.payload) {
-        hydrateBanditSlot(slotEl, xid, decision);
+      // 2) Referrer chain & URL
+      json.last = input.last || getStored(C.REFERRAL) || document.referrer || '';
+      json.url = input.url || window.location.href;
+      if (json.ename === 'load' || json.ename === 'page_view' || json.ename === 'reroute') {
+        setStored(C.REFERRAL, json.url, 1);
       }
 
-      return decision;
-    } catch {
+      // 3) SSR Article & Headless CMS tracking bootstrap
+      var articleEl = document.querySelector('[data-sfpl-article-slug]');
+      if (articleEl) {
+        var artSlug = articleEl.getAttribute('data-sfpl-article-slug');
+        var artVer = articleEl.getAttribute('data-sfpl-article-ver');
+        var artArm = articleEl.getAttribute('data-sfpl-article-arm');
+        var artXid = articleEl.getAttribute('data-sfpl-article-xid');
+        if (artSlug && !json.content && !getStored(C.CONTENT)) {
+          json.content = artSlug;
+          setStored(C.CONTENT, artSlug, COOKIE_EXPIRY);
+        }
+        if (artVer != null && json.ver === undefined) {
+          json.ver = artVer;
+          setStored(C.VER, artVer, COOKIE_EXPIRY);
+        }
+        if (artArm && !json.arm_id && !getStored(C.ARM_ID)) {
+          json.arm_id = artArm;
+          setStored(C.ARM_ID, artArm, COOKIE_EXPIRY);
+        }
+        if (artXid && !json.xid && !getStored(C.EXPERIMENT)) {
+          json.xid = artXid;
+          setStored(C.EXPERIMENT, artXid, COOKIE_EXPIRY);
+        }
+        if (artSlug && artArm) {
+          setStickyExpArm(artXid || artSlug, artArm);
+          activePageExperiments[artXid || artSlug] = {
+            arm_id: artArm,
+            decision_id: getStickyDecisionId(artXid || artSlug),
+            preview_mode: false,
+            cms_path: window.location.pathname
+          };
+        }
+      }
+
+      var cmsDivEl = document.querySelector('[data-sfpl-cms-tracking]');
+      var cmsScriptEl = !cmsDivEl ? document.querySelector('script[type="application/sfpl+cms-tracking"]') : null;
+      var cmsRaw = cmsDivEl
+        ? cmsDivEl.getAttribute('data-sfpl-cms-tracking')
+        : (cmsScriptEl ? cmsScriptEl.getAttribute('data') : null);
+      if (cmsRaw) {
+        var cms = null;
+        try { cms = JSON.parse(cmsRaw); } catch (_) {}
+        if (cms) {
+          if (cms.xid && !json.xid) { json.xid = cms.xid; setStored(C.EXPERIMENT, cms.xid, COOKIE_EXPIRY); }
+          if (cms.arm_id && !json.arm_id) { json.arm_id = cms.arm_id; setStored(C.ARM_ID, cms.arm_id, COOKIE_EXPIRY); }
+          if (cms.arm_id && !json.content && !getStored(C.CONTENT)) { json.content = cms.arm_id; }
+          if (cms.ver != null && json.ver === undefined) { json.ver = cms.ver; setStored(C.VER, String(cms.ver), COOKIE_EXPIRY); }
+          if (cms.mcid && !json.mcid) { json.mcid = cms.mcid; setStored(C.MCID, cms.mcid, COOKIE_EXPIRY); }
+          if (cms.acquisition_arm_id && !json.acquisition_arm_id) { json.acquisition_arm_id = cms.acquisition_arm_id; }
+          if (cms.thost) json.thost = cms.thost;
+          if (cms.dkey) json.dkey = cms.dkey;
+          if (cms.xid && cms.arm_id) {
+            setStickyExpArm(cms.xid, cms.arm_id, cms.decision_id);
+            activePageExperiments[cms.xid] = {
+              arm_id: cms.arm_id,
+              decision_id: cms.decision_id || getStickyDecisionId(cms.xid),
+              preview_mode: false,
+              cms_path: window.location.pathname
+            };
+          }
+          var cmsParams = {};
+          try {
+            cmsParams = typeof cms.params === 'string' ? (JSON.parse(cms.params) || {}) : (cms.params || {});
+          } catch (_) { cmsParams = {}; }
+          if (Object.keys(cmsParams).length) {
+            json.params = Object.assign({}, cmsParams, json.params || {});
+          }
+        }
+      }
+
+      // 4) Restore persisted attribution params
+      QP_COOKIES.forEach(function (k) {
+        var v = getStored(k);
+        if (v && json[k] === undefined) json[k] = v;
+      });
+
+      // 5) Attach persistent Component ID (`cid` / `component_id`) & component map to EVERY event
+      var effectiveCid = json.cid || json.component_id || getPrimaryComponentId();
+      if (effectiveCid) {
+        json.cid = String(effectiveCid);
+        json.component_id = String(effectiveCid);
+        var compEntry = storedComponents[effectiveCid];
+        if (compEntry) {
+          if (json.client_xid === compEntry.xid || (!json.xid && compEntry.xid)) {
+            json.xid = compEntry.xid;
+          }
+          if (json.client_xid === compEntry.xid || (!json.arm_id && compEntry.arm_id)) {
+            json.arm_id = compEntry.arm_id;
+          }
+        }
+      }
+      if (json.client_xid && !json.xid) json.xid = json.client_xid;
+      if (json.client_arm_id && !json.arm_id) json.arm_id = json.client_arm_id;
+      if (json.xid && !json.ename) json.ename = json.xid;
+
+      // 6) Session idle rotation & Visitor ID (UUIDs)
+      var now = Date.now();
+      var la = Number(getStored(C.LAST_ACTIVE) || 0);
+      json.afk = la ? Math.max(0, now - la) : 0;
+      setStored(C.LAST_ACTIVE, String(now), VISITOR_EXPIRY);
+      json.sid = la && json.afk < SESSION_TIMEOUT ? getSessionId() : rotateSessionId();
+      json.vid = getOrSetVisitorId();
+
+      // 7) User, Tenant OID & Sub-Org
+      var uid = getStored(C.USER); if (uid && !json.uid) json.uid = uid;
+      var oid = getEffectiveOid(); if (oid && !json.oid) json.oid = oid;
+      var orgSlug = getEffectiveOrg(json.org); if (orgSlug && !json.org) json.org = orgSlug;
+
+      if (!json.thost && TRACKER_HOST) json.thost = TRACKER_HOST;
+      if (!json.shost && window.location && window.location.hostname) json.shost = window.location.hostname;
+      if (DOMAIN_KEY && !json.dkey) json.dkey = DOMAIN_KEY;
+
+      // 8) Ad-network click cookies & client environment
+      var gaid = getStored('_ga_gclid') || getCookie('_ga'); if (gaid && !json.gaid) json.gaid = gaid;
+      var fbid = getStored('_fbc') || getCookie('_fbp'); if (fbid && !json.fbid) json.fbid = fbid;
+      var msid = getStored('_uetmsclkid') || getCookie('MUID'); if (msid && !json.msid) json.msid = msid;
+
+      try { json.tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (_) { json.tz = 'UTC'; }
+      json.culture = navigator.language || 'en-US';
+      json.device = detectDevice();
+      json.os = detectOS();
+      var br = detectBrowser();
+      if (br && !json.browser) json.browser = br;
+      json.w = window.innerWidth || 0;
+      json.h = window.innerHeight || 0;
+      setStored(C.DEVICE, json.device, COOKIE_EXPIRY);
+      setStored(C.OS, json.os, COOKIE_EXPIRY);
+
+      if (json.direction) { json.dir = json.direction; delete json.direction; }
+      json.tv = TRACKER_VERSION;
+      if (!json.app) {
+        json.app = cfg.app || ds.app || orgSlug || getHostRoot().split('.')[0] || 'web';
+      }
+      if (cfg.release || ds.release) json.rv = cfg.release || ds.release;
+
+      // 9) Enrich `params` with stored component attribution & active experiments
+      var componentsSnap = getComponentsSnapshot();
+      var extraParams = Object.assign({}, json.params || {});
+      if (effectiveCid) {
+        extraParams.cid = String(effectiveCid);
+        extraParams.component_id = String(effectiveCid);
+      }
+      if (Object.keys(componentsSnap).length > 0) {
+        extraParams.components = componentsSnap;
+      }
+      if (Object.keys(activePageExperiments).length > 0) {
+        extraParams.client_experiments = activePageExperiments;
+      }
+      if (Object.keys(extraParams).length > 0) {
+        json.params = extraParams;
+      }
+
+      // 10) Collect bandit reward targets for direct ClickHouse `bandit_events` write on tracker
+      var banditTargets = collectBanditTargets(json);
+      if (banditTargets.length > 0) {
+        json.bandit_targets = banditTargets;
+      }
+
+      if (json.first) {
+        var firstEvt = Object.assign({}, json, { ename: 'visited', etyp: 'session' });
+        delete firstEvt.bandit_targets;
+        send(firstEvt);
+      }
+      send(json);
+      syncBanditFallbackIfNoTracker(json, banditTargets);
+      return json;
+    } catch (_) {
       return null;
     }
   }
 
-  function hydrateBanditSlot(slotEl, xid, decision) {
-    const payload = decision.payload || {};
-    slotEl.setAttribute('data-sfpl-arm', decision.selected_arm_id);
+  // ─── Viewport Impressions, Client Bandit `decide` & Headless CMS ────────────
+  function observeViewportImpression(targetEl, xid, armId, decisionId, isPreview, cid) {
+    if (!targetEl || !xid || !armId || isPreview) return;
+    var dedupKey = (cid ? cid + ':' : '') + xid + ':' + armId;
+    if (observedImpressions.has(dedupKey)) return;
 
-    // Populate [data-sfpl-field="..."] children
-    slotEl.querySelectorAll('[data-sfpl-field]').forEach(function (el) {
-      const field = el.getAttribute('data-sfpl-field');
+    function fireImpression() {
+      if (observedImpressions.has(dedupKey)) return;
+      observedImpressions.add(dedupKey);
+      track({
+        ename: 'impression',
+        etyp: 'view',
+        cid: cid || undefined,
+        client_xid: xid,
+        client_arm_id: armId,
+        decision_id: decisionId || '',
+        sync_bandit: true
+      });
+    }
+
+    if (typeof IntersectionObserver === 'function') {
+      var obs = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            obs.disconnect();
+            fireImpression();
+          }
+        });
+      }, { threshold: 0.25 });
+      obs.observe(targetEl);
+    } else {
+      fireImpression();
+    }
+  }
+
+  function hydrateBanditSlot(slotEl, xid, decision) {
+    var payload = decision.payload || {};
+    slotEl.setAttribute('data-sfpl-arm', decision.selected_arm_id);
+    slotEl.querySelectorAll('[data-sfpl-field], [data-sfpl-slot]').forEach(function (el) {
+      var field = el.getAttribute('data-sfpl-slot') || el.getAttribute('data-sfpl-field');
       if (!field || !(field in payload)) return;
-      const val = payload[field];
-      const tag = (el.tagName || '').toLowerCase();
-      if (tag === 'img' && typeof val === 'string') {
-        el.setAttribute('src', val);
-      } else if (tag === 'video' && typeof val === 'string') {
+      var val = payload[field];
+      var tag = (el.tagName || '').toLowerCase();
+      if ((tag === 'img' || tag === 'video') && typeof val === 'string') {
         el.setAttribute('src', val);
       } else if (tag === 'a' && field === 'cta_url' && typeof val === 'string') {
         el.setAttribute('href', val);
@@ -750,154 +1029,142 @@
       }
     });
 
-    // Observe real viewport visibility before recording impression
-    observeViewportImpression(slotEl, xid, decision.selected_arm_id, decision.decision_id, false);
+    observeViewportImpression(slotEl, xid, decision.selected_arm_id, decision.decision_id, false, '');
 
-    // Bind CTA click hooks inside the slot
     slotEl.querySelectorAll('[data-sfpl-cta], a, button').forEach(function (btn) {
       if (btn.dataset.sfplBound === '1') return;
       btn.dataset.sfplBound = '1';
       btn.addEventListener('click', function () {
+        btn.dataset.sfplHandledClick = '1';
         track({
           ename: 'click',
           etyp: 'engagement',
           client_xid: xid,
           client_arm_id: decision.selected_arm_id,
           decision_id: decision.decision_id,
-          sync_bandit: true,
+          sync_bandit: true
         });
       });
     });
   }
 
-  function observeViewportImpression(targetEl, xid, armId, decisionId, isPreview) {
-    if (!targetEl || !xid || !armId || isPreview) return;
-    const dedupKey = xid + ':' + armId;
-    if (observedImpressions.has(dedupKey)) return;
+  function decide(xid, options) {
+    var opts = options || {};
+    var oid = opts.oid || getEffectiveOid();
+    if (!API_V1 || !oid || !xid) return Promise.resolve(null);
 
-    const fireImpression = function () {
-      if (observedImpressions.has(dedupKey)) return;
-      observedImpressions.add(dedupKey);
-      track({
-        ename: 'impression',
-        etyp: 'view',
-        client_xid: xid,
-        client_arm_id: armId,
-        decision_id: decisionId || '',
-        sync_bandit: true,
-      });
+    var vid = getOrSetVisitorId();
+    var effectiveThost = opts.thost || TRACKER_HOST;
+    var effectiveShost = (window.location && window.location.hostname) || '';
+    var effectiveDkey = opts.dkey || DOMAIN_KEY || undefined;
+    var body = {
+      xid: xid,
+      vid: vid,
+      uid: getStored(C.USER) || '',
+      org: getEffectiveOrg(opts.org),
+      dkey: effectiveDkey,
+      thost: effectiveThost,
+      shost: effectiveShost,
+      sticky: opts.sticky !== false,
+      force_resample: Boolean(opts.forceResample),
+      record_impression: Boolean(opts.recordImpression),
+      candidate_arms: opts.candidateArms || undefined,
+      context: Object.assign({
+        device: detectDevice(),
+        os: detectOS(),
+        tz: (function () { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) { return ''; } })(),
+        culture: navigator.language || '',
+        url: window.location.href,
+        path: window.location.pathname,
+        source: getStored(C.SOURCE) || '',
+        medium: getStored(C.MEDIUM) || '',
+        campaign: getStored(C.CAMPAIGN) || '',
+        mcid: getStored(C.MCID) || '',
+        cid: getPrimaryComponentId() || '',
+        thost: effectiveThost,
+        shost: effectiveShost
+      }, opts.context || {})
     };
 
-    if (typeof IntersectionObserver === 'function') {
-      const obs = new IntersectionObserver(
-        function (entries) {
-          entries.forEach(function (entry) {
-            if (entry.isIntersecting) {
-              obs.disconnect();
-              fireImpression();
-            }
-          });
-        },
-        { threshold: 0.25 }
-      );
-      obs.observe(targetEl);
-    } else {
-      fireImpression();
-    }
+    return window.fetch(API_V1 + '/client-bandit/' + encodeURIComponent(oid) + '/decide', {
+      method: 'POST',
+      headers: buildTenantHeaders({ 'Content-Type': 'application/json' }, effectiveThost, effectiveDkey),
+      body: JSON.stringify(body),
+      credentials: 'omit'
+    }).then(function (res) {
+      if (!res.ok) return null;
+      return res.json();
+    }).then(function (decision) {
+      if (!decision || !decision.selected_arm_id) return decision;
+      setStickyExpArm(xid, decision.selected_arm_id, decision.decision_id);
+      activePageExperiments[xid] = {
+        arm_id: decision.selected_arm_id,
+        decision_id: decision.decision_id || '',
+        preview_mode: false
+      };
+      var selector = opts.targetSelector || '[data-sfpl-xid="' + xid + '"]';
+      var slotEl = document.querySelector(selector);
+      if (slotEl && decision.payload) hydrateBanditSlot(slotEl, xid, decision);
+      return decision;
+    }).catch(function () { return null; });
   }
 
-  // ─── Multi-Tenant Headless Bandit CMS Resolver (track.resolveCms) ───────────
-  /**
-   * Resolve and mount a multi-variant Headless Bandit CMS item from
-   * GET /v1/cms/{oid}/resolve into [data-sfpl-cms-root].
-   */
-  async function resolveCms(options) {
-    options = options || {};
-    const mountEl =
-      options.mountEl ||
-      document.querySelector(options.selector || '[data-sfpl-cms-root]');
-    if (!mountEl) return null;
+  function resolveCms(options) {
+    var opts = options || {};
+    var mountEl = opts.mountEl || document.querySelector(opts.selector || '[data-sfpl-cms-root]');
+    if (!mountEl) return Promise.resolve(null);
 
-    const oid = options.oid || mountEl.getAttribute('data-sfpl-oid') || getEffectiveOid();
-    if (!API_V1 || !oid) return null;
+    var oid = opts.oid || mountEl.getAttribute('data-sfpl-oid') || getEffectiveOid();
+    if (!API_V1 || !oid) return Promise.resolve(null);
 
-    const pathname =
-      options.path ||
-      mountEl.getAttribute('data-sfpl-path') ||
-      window.location.pathname ||
-      ROUTE_PREFIX;
+    var pathname = opts.path || mountEl.getAttribute('data-sfpl-path') || window.location.pathname || ROUTE_PREFIX;
+    var previewArm = opts.previewArm || '';
+    try { previewArm = previewArm || new URLSearchParams(window.location.search).get('preview_arm') || ''; } catch (_) {}
+    var vid = getOrSetVisitorId();
 
-    const urlParams = new URLSearchParams(window.location.search);
-    const previewArm = options.previewArm || urlParams.get('preview_arm') || '';
-    const vid = getOrSetVisitorId();
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, CMS_TIMEOUT_MS) : null;
 
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller
-      ? setTimeout(function () { controller.abort(); }, CMS_TIMEOUT_MS)
-      : null;
+    var effectiveOrg = getEffectiveOrg(opts.org || mountEl.getAttribute('data-sfpl-org'));
+    var effectiveThost = opts.thost || TRACKER_HOST;
+    var effectiveShost = (window.location && window.location.hostname) || '';
+    var effectiveDkey = opts.dkey || DOMAIN_KEY || '';
+    var reqUrl = API_V1 + '/cms/' + encodeURIComponent(oid) + '/resolve?path=' + encodeURIComponent(pathname) + '&vid=' + encodeURIComponent(vid);
+    if (effectiveOrg) reqUrl += '&org=' + encodeURIComponent(effectiveOrg);
+    if (effectiveThost) reqUrl += '&thost=' + encodeURIComponent(effectiveThost);
+    if (effectiveShost) reqUrl += '&shost=' + encodeURIComponent(effectiveShost);
+    if (effectiveDkey) reqUrl += '&dkey=' + encodeURIComponent(effectiveDkey);
+    if (previewArm) reqUrl += '&preview_arm=' + encodeURIComponent(previewArm);
 
-    try {
-      const effectiveOrg = getEffectiveOrg(options.org || mountEl.getAttribute('data-sfpl-org'));
-      const effectiveThost = options.thost || TRACKER_HOST;
-      const effectiveShost = (window.location && window.location.hostname) || '';
-      const effectiveDkey = options.dkey || DOMAIN_KEY || '';
-      let reqUrl =
-        API_V1 +
-        '/cms/' +
-        encodeURIComponent(oid) +
-        '/resolve?path=' +
-        encodeURIComponent(pathname) +
-        '&vid=' +
-        encodeURIComponent(vid);
-      if (effectiveOrg) {
-        reqUrl += '&org=' + encodeURIComponent(effectiveOrg);
-      }
-      if (effectiveThost) {
-        reqUrl += '&thost=' + encodeURIComponent(effectiveThost);
-      }
-      if (effectiveShost) {
-        reqUrl += '&shost=' + encodeURIComponent(effectiveShost);
-      }
-      if (effectiveDkey) {
-        reqUrl += '&dkey=' + encodeURIComponent(effectiveDkey);
-      }
-      if (previewArm) {
-        reqUrl += '&preview_arm=' + encodeURIComponent(previewArm);
-      }
-
-      const res = await window.fetch(reqUrl, {
-        headers: buildTenantHeaders({}, effectiveThost, effectiveDkey),
-        signal: controller ? controller.signal : undefined,
-        credentials: 'omit',
-      });
+    return window.fetch(reqUrl, {
+      headers: buildTenantHeaders({}, effectiveThost, effectiveDkey),
+      signal: controller ? controller.signal : undefined,
+      credentials: 'omit'
+    }).then(function (res) {
       if (timer) clearTimeout(timer);
       if (!res.ok) return null;
-
-      const data = await res.json();
+      return res.json();
+    }).then(function (data) {
       if (!data || !data.arm) return null;
+      var xid = data.xid;
+      var armId = data.selected_arm_id;
+      var decisionId = (data.decision && data.decision.decision_id) || '';
+      var isPreview = Boolean(data.decision && data.decision.preview_mode);
 
-      const xid = data.xid;
-      const armId = data.selected_arm_id;
-      const decisionId = (data.decision && data.decision.decision_id) || '';
-      const isPreview = Boolean(data.decision && data.decision.preview_mode);
-
-      if (!isPreview) {
-        setStickyExpArm(xid, armId, decisionId);
-      }
+      if (!isPreview) setStickyExpArm(xid, armId, decisionId);
       activePageExperiments[xid] = {
         arm_id: armId,
         decision_id: decisionId,
         preview_mode: isPreview,
-        cms_path: data.content_path,
+        cms_path: data.content_path
       };
 
-      // Update SEO & OpenGraph metadata dynamically
       if (data.arm.headline) {
-        const siteName = (data.config && data.config.site_name) || '';
-        document.title = siteName ? data.arm.headline + ' | ' + siteName : data.arm.headline;
+        var siteName = (data.config && data.config.site_name) || '';
+        document.title = siteName ? (data.arm.headline + ' | ' + siteName) : data.arm.headline;
       }
       if (data.canonical_url) {
-        let linkCanonical = document.querySelector('link[rel="canonical"]');
+        var linkCanonical = document.querySelector('link[rel="canonical"]');
         if (!linkCanonical) {
           linkCanonical = document.createElement('link');
           linkCanonical.setAttribute('rel', 'canonical');
@@ -905,18 +1172,12 @@
         }
         linkCanonical.setAttribute('href', data.canonical_url);
       }
-
-      // Render compiled HTML fragment (with CloudFront CNAME media & rewritten internal links)
       if (data.arm.html) {
         mountEl.innerHTML = data.arm.html;
       }
-
-      // Observe real viewport exposure before recording impression
       if (!isPreview && !(data.decision && data.decision.is_bot)) {
-        observeViewportImpression(mountEl, xid, armId, decisionId, isPreview);
+        observeViewportImpression(mountEl, xid, armId, decisionId, isPreview, '');
       }
-
-      // Bind tracked CTA conversion clicks
       mountEl.querySelectorAll('[data-sfpl-cms-cta]').forEach(function (ctaBtn) {
         ctaBtn.addEventListener('click', function () {
           if (isPreview) return;
@@ -927,264 +1188,379 @@
             client_xid: xid,
             client_arm_id: armId,
             decision_id: decisionId,
-            sync_bandit: true,
+            sync_bandit: true
           });
         });
       });
-
-      // Bind CloudFront video engagement telemetry
       mountEl.querySelectorAll('video.x-cms-video, video[data-sfpl-video-arm]').forEach(function (videoEl) {
-        let playedSent = false;
-        let completedSent = false;
+        var playedSent = false;
+        var completedSent = false;
         videoEl.addEventListener('play', function () {
           if (playedSent || isPreview) return;
           playedSent = true;
-          track({
-            ename: 'video_play',
-            etyp: 'engagement',
-            client_xid: xid,
-            client_arm_id: armId,
-            decision_id: decisionId,
-            sync_bandit: true,
-          });
+          track({ ename: 'video_play', etyp: 'engagement', client_xid: xid, client_arm_id: armId, decision_id: decisionId, sync_bandit: true });
         });
         videoEl.addEventListener('ended', function () {
           if (completedSent || isPreview) return;
           completedSent = true;
-          track({
-            ename: 'video_complete',
-            etyp: 'engagement',
-            score: 0.5,
-            client_xid: xid,
-            client_arm_id: armId,
-            decision_id: decisionId,
-            sync_bandit: true,
-          });
+          track({ ename: 'video_complete', etyp: 'engagement', score: 0.5, client_xid: xid, client_arm_id: armId, decision_id: decisionId, sync_bandit: true });
         });
       });
-
       return data;
-    } catch {
+    }).catch(function () {
       if (timer) clearTimeout(timer);
       return null;
-    }
-  }
-
-  // Auto-hydrate any declarative [data-sfpl-xid] slots & [data-sfpl-cms-root] containers
-  function autoHydrateBanditAndCms() {
-    if (!API_V1) return;
-    const cmsRoot = document.querySelector('[data-sfpl-cms-root]');
-    if (cmsRoot) {
-      resolveCms({ mountEl: cmsRoot });
-    }
-    document.querySelectorAll('[data-sfpl-xid]').forEach(function (el) {
-      if (el.classList.contains('x-cms-article')) return; // Already managed by CMS resolver
-      const xid = el.getAttribute('data-sfpl-xid');
-      if (xid) {
-        decide(xid, { targetSelector: '[data-sfpl-xid="' + xid + '"]' });
-      }
     });
   }
 
-  // Helper to set authenticated user / org identity after login or signup
-  function setTrackerUser(uid, oid, jwt) {
-    if (uid) setCookie(C.USER, uid, VISITOR_EXPIRY);
-    if (oid) setCookie(C.ORG, oid, VISITOR_EXPIRY);
+  function autoHydrateBanditAndCms() {
+    hydrateSsrComponentBandits();
+    if (!API_V1) return;
+    var cmsRoot = document.querySelector('[data-sfpl-cms-root]');
+    if (cmsRoot) resolveCms({ mountEl: cmsRoot });
+    document.querySelectorAll('[data-sfpl-xid]').forEach(function (el) {
+      if (el.classList && el.classList.contains('x-cms-article')) return;
+      var xid = el.getAttribute('data-sfpl-xid');
+      if (xid) decide(xid, { targetSelector: '[data-sfpl-xid="' + xid + '"]' });
+    });
+  }
+
+  function setTrackerUser(uid, subOrgOrOid, jwt) {
+    if (uid) setStored(C.USER, uid, VISITOR_EXPIRY);
+    var tenantOid = getEffectiveOid();
+    if (tenantOid) setStored(C.ORG, tenantOid, VISITOR_EXPIRY);
+    if (subOrgOrOid && subOrgOrOid !== tenantOid) {
+      setStored(C.ORG_SLUG, subOrgOrOid, VISITOR_EXPIRY);
+    }
     if (jwt) setCookie(C.AUTH, jwt, COOKIE_EXPIRY);
   }
 
-  // ─── Auto-Init ──────────────────────────────────────────────────────────────
-  (function init() {
-    let vid = getCookie(C.VISITOR);
-    if (!vid) {
-      vid = uuid();
-      setCookie(C.VISITOR, vid, VISITOR_EXPIRY);
-      setCookie(C.SESSION, vid, 1);
-      try { track({ ename: 'visited', vid: vid, sid: vid, etyp: 'cookie' }); } catch {}
-    } else {
-      try { localStorage.setItem('sfpl_vid', vid); } catch {}
-    }
-  })();
-
-  // ─── Scroll Depth, Active Dwell & Click Heatmap Telemetry ───────────────────
-  let pageEnterTs = Date.now();
-  let lastActiveInputTs = Date.now();
-  let activeEngagementMs = 0;
-  let maxScrollPct = 0;
-  let exitFlushedForUrl = '';
-  const recentClicks = [];
+  // ─── Scroll Depth, Active Dwell, Rage Clicks & Click Heatmap Telemetry ──────
+  var pageEnterTs = 0;
+  var lastActiveInputTs = 0;
+  var activeEngagementMs = 0;
+  var maxScrollPct = 0;
+  var exitFlushedForUrl = '';
+  var recentClicks = [];
 
   function computeScrollPct() {
     try {
-      const doc = document.documentElement || document.body;
-      const scrollTop = window.pageYOffset || doc.scrollTop || 0;
-      const viewportH = window.innerHeight || doc.clientHeight || 0;
-      const fullH = Math.max(doc.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, 1);
+      var doc = document.documentElement || document.body;
+      var scrollTop = window.pageYOffset || (doc && doc.scrollTop) || 0;
+      var viewportH = window.innerHeight || (doc && doc.clientHeight) || 0;
+      var fullH = Math.max((doc && doc.scrollHeight) || 0, (document.body && document.body.scrollHeight) || 0, 1);
       if (fullH <= viewportH) return 100;
       return Math.min(100, Math.max(0, Math.round(((scrollTop + viewportH) / fullH) * 100)));
-    } catch {
+    } catch (_) {
       return 0;
     }
   }
 
   function recordUserActivity() {
-    const now = Date.now();
-    const delta = now - lastActiveInputTs;
-    if (delta > 0 && delta < 30000) {
-      activeEngagementMs += delta;
+    var now = Date.now();
+    if (lastActiveInputTs > 0) {
+      var delta = now - lastActiveInputTs;
+      if (delta > 0 && delta < 30000) {
+        activeEngagementMs += delta;
+      }
     }
     lastActiveInputTs = now;
   }
 
   function resetPageEngagement() {
-    pageEnterTs = Date.now();
-    lastActiveInputTs = pageEnterTs;
+    var now = Date.now();
+    pageEnterTs = now;
+    lastActiveInputTs = now;
     activeEngagementMs = 0;
     maxScrollPct = computeScrollPct();
     exitFlushedForUrl = '';
   }
 
   function flushPageEngagement(exitUrl) {
-    const targetUrl = exitUrl || lastUrl || window.location.href;
-    if (!targetUrl || exitFlushedForUrl === targetUrl) return;
+    var targetUrl = exitUrl || window.location.href;
+    if (!targetUrl || exitFlushedForUrl === targetUrl || !pageEnterTs) return;
+    if (isSkippedPath(window.location.pathname)) return;
     recordUserActivity();
-    const dwellMs = Math.max(0, Date.now() - pageEnterTs);
+    var dwellMs = Math.max(0, Date.now() - pageEnterTs);
     if (dwellMs < 250) return;
     exitFlushedForUrl = targetUrl;
-    const finalScroll = Math.max(maxScrollPct, computeScrollPct());
-    try {
-      track({
-        ename: 'page_exit',
-        etyp: 'engagement',
-        url: targetUrl,
-        duration: dwellMs,
-        params: {
-          max_scroll_pct: finalScroll,
-          active_ms: Math.min(dwellMs, Math.round(activeEngagementMs)),
-        },
-      });
-    } catch {}
-  }
-
-  window.addEventListener('scroll', function () {
-    recordUserActivity();
-    const pct = computeScrollPct();
-    if (pct > maxScrollPct) maxScrollPct = pct;
-  }, { passive: true });
-
-  window.addEventListener('pointerdown', recordUserActivity, { passive: true });
-  window.addEventListener('keydown', recordUserActivity, { passive: true });
-
-  document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'hidden') {
-      flushPageEngagement(window.location.href);
-    } else if (document.visibilityState === 'visible') {
-      lastActiveInputTs = Date.now();
-      exitFlushedForUrl = '';
-    }
-  });
-  window.addEventListener('pagehide', function () {
-    flushPageEngagement(window.location.href);
-  });
-
-  // ─── Click Tracking ─────────────────────────────────────────────────────────
-  window.addEventListener('click', function (e) {
-    const el = e.target;
-    if (!el) return;
-    recordUserActivity();
-    const tag = (el.tagName || '').toLowerCase();
-    if (tag === 'canvas') return;
-
-    const now = Date.now();
-    const cx = Number(e.clientX || 0);
-    const cy = Number(e.clientY || 0);
-    recentClicks.push({ ts: now, cx: cx, cy: cy });
-    while (recentClicks.length > 5) recentClicks.shift();
-    const nearbyRapid = recentClicks.filter(function (c) {
-      return now - c.ts <= 800 && Math.hypot(cx - c.cx, cy - c.cy) <= 30;
-    }).length;
-    const isRage = nearbyRapid >= 3;
-
-    const text = (el.textContent || '').trim().substring(0, 50).toLowerCase();
-    const trackData = el.closest?.('[data-track]')?.dataset?.track;
-    const alt = el.closest?.('[alt]')?.getAttribute?.('alt');
-    const label = trackData || text || alt || (isRage ? tag : '');
-    if (label || isRage) {
-      const vw = window.innerWidth || 0;
-      const vh = window.innerHeight || 0;
-      const clickParams = {
-        firsttext: label || tag,
-        x: Math.round(e.pageX || cx),
-        y: Math.round(e.pageY || cy),
-        vx: vw > 0 ? +(cx / vw).toFixed(4) : 0,
-        vy: vh > 0 ? +(cy / vh).toFixed(4) : 0,
-        tag: tag,
-      };
-      const elId = el.id || el.closest?.('[id]')?.id;
-      if (elId) clickParams.el_id = String(elId).substring(0, 64);
-      const anchorHref = el.closest?.('a')?.href;
-      if (anchorHref) clickParams.href = String(anchorHref).substring(0, 300);
-      if (isRage) clickParams.rage = 1;
-      track({ ename: 'click', etyp: 'engagement', params: clickParams });
-    }
-  });
-
-  // ─── Page Navigation & SPA Route Tracking ───────────────────────────────────
-  function onRouteChange() {
-    const url = window.location.href;
-    if (url !== lastUrl) {
-      flushPageEngagement(lastUrl);
-      resetPageEngagement();
-      try { track({ ename: 'reroute', etyp: 'page', last: lastUrl, url: url }); } catch {}
-      lastUrl = url;
-      autoHydrateBanditAndCms();
-    }
-  }
-
-  window.addEventListener('popstate', onRouteChange);
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function () {
-      track({ ename: 'load', etyp: 'page', last: lastUrl, url: window.location.href });
-      lastUrl = window.location.href;
-      autoHydrateBanditAndCms();
+    var finalScroll = Math.max(maxScrollPct, computeScrollPct());
+    track({
+      ename: 'page_exit',
+      etyp: 'engagement',
+      url: targetUrl,
+      duration: dwellMs,
+      params: {
+        max_scroll_pct: finalScroll,
+        active_ms: Math.min(dwellMs, Math.round(activeEngagementMs))
+      }
     });
-  } else {
-    track({ ename: 'load', etyp: 'page', last: lastUrl, url: window.location.href });
-    lastUrl = window.location.href;
-    autoHydrateBanditAndCms();
   }
 
-  const _pushState = history.pushState;
-  const _replaceState = history.replaceState;
-  history.pushState = function () {
-    _pushState.apply(this, arguments);
-    onRouteChange();
-  };
-  history.replaceState = function () {
-    _replaceState.apply(this, arguments);
-    onRouteChange();
-  };
+  // Find enclosing component (`[data-sfpl-cmp]`) even when `data-sfpl-cmp` is placed on a sibling `<h1>` inside `.hero`.
+  function findClickedComponentMeta(el) {
+    if (!el || typeof el.closest !== 'function') return null;
+    var cmpEl = el.closest('[data-sfpl-cmp]');
+    if (!cmpEl) {
+      var heroScope = el.closest('.hero, section, header');
+      if (heroScope) cmpEl = heroScope.querySelector('[data-sfpl-cmp]');
+    }
+    if (!cmpEl) return null;
+    var cid = cmpEl.getAttribute('data-sfpl-cmp');
+    if (!cid) return null;
+    var interactive = el.closest('a, button, [role="button"], input[type="submit"], [data-sfpl-cta], [data-sfpl-slot="cta"], [data-sfpl-field="cta"]');
+    if (!interactive) return null;
+    loadStoredComponents();
+    var stored = storedComponents[cid] || {};
+    return {
+      cid: cid,
+      xid: cmpEl.getAttribute('data-sfpl-cmp-xid') || stored.xid || '',
+      arm_id: cmpEl.getAttribute('data-sfpl-cmp-arm') || stored.arm_id || '',
+      decision_id: cmpEl.getAttribute('data-sfpl-cmp-dec') || stored.decision_id || '',
+      interactive: interactive
+    };
+  }
 
-  // ─── Exports & Global Hooks ─────────────────────────────────────────────────
+  var started = false;
+  var lastTrackedUrl = '';
+
+  function initTracker() {
+    if (started) return;
+    started = true;
+
+    loadStoredComponents();
+    consumeLegacyUrlCmpParam();
+    hydrateSsrComponentBandits();
+
+    if (!pageEnterTs) resetPageEngagement();
+    setupWebSocket();
+
+    if (!isSkippedPath(window.location.pathname) && isConsentAllowed()) {
+      if (!getCookie(C.VISITOR) && !lsGet('sfpl_vid')) {
+        var vid = getOrSetVisitorId();
+        track({ ename: 'visited', etyp: 'cookie', vid: vid });
+      }
+      if (!MANUAL_PAGEVIEW && TRACKER_URL) {
+        lastTrackedUrl = window.location.href;
+        track({ ename: 'load', etyp: 'page', url: lastTrackedUrl });
+        autoHydrateBanditAndCms();
+      }
+    }
+
+    // SPA History / Popstate Navigation Hooks (when not manually driven by framework PageTracker)
+    if (!MANUAL_PAGEVIEW && window.history) {
+      var handleRouteChange = function () {
+        setTimeout(function () {
+          var nextUrl = window.location.href;
+          if (!nextUrl || nextUrl === lastTrackedUrl) return;
+          if (isSkippedPath(window.location.pathname)) {
+            lastTrackedUrl = nextUrl;
+            return;
+          }
+          var prev = lastTrackedUrl;
+          if (prev) flushPageEngagement(prev);
+          resetPageEngagement();
+          lastTrackedUrl = nextUrl;
+          track({ ename: prev ? 'reroute' : 'load', etyp: 'page', last: prev || document.referrer, url: nextUrl });
+          autoHydrateBanditAndCms();
+        }, 0);
+      };
+      var origPush = window.history.pushState;
+      var origReplace = window.history.replaceState;
+      if (typeof origPush === 'function') {
+        window.history.pushState = function () {
+          var ret = origPush.apply(this, arguments);
+          handleRouteChange();
+          return ret;
+        };
+      }
+      if (typeof origReplace === 'function') {
+        window.history.replaceState = function () {
+          var ret = origReplace.apply(this, arguments);
+          handleRouteChange();
+          return ret;
+        };
+      }
+      window.addEventListener('popstate', handleRouteChange);
+    }
+
+    window.addEventListener('scroll', function () {
+      recordUserActivity();
+      var pct = computeScrollPct();
+      if (pct > maxScrollPct) maxScrollPct = pct;
+    }, { passive: true });
+
+    window.addEventListener('pointerdown', recordUserActivity, { passive: true });
+    window.addEventListener('keydown', recordUserActivity, { passive: true });
+
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden') {
+        flushPageEngagement(window.location.href);
+      } else if (document.visibilityState === 'visible') {
+        lastActiveInputTs = Date.now();
+        exitFlushedForUrl = '';
+      }
+    });
+    window.addEventListener('pagehide', function () {
+      flushPageEngagement(window.location.href);
+    });
+
+    window.addEventListener('click', function (e) {
+      if (isSkippedPath(window.location.pathname)) return;
+      var el = e.target;
+      if (!el) return;
+      recordUserActivity();
+      var tag = (el.tagName || '').toLowerCase();
+      if (tag === 'canvas') return;
+
+      var now = Date.now();
+      var cx = Number(e.clientX || 0);
+      var cy = Number(e.clientY || 0);
+      recentClicks.push({ ts: now, cx: cx, cy: cy });
+      while (recentClicks.length > 5) recentClicks.shift();
+      var nearbyRapid = recentClicks.filter(function (c) {
+        return now - c.ts <= 800 && Math.hypot(cx - c.cx, cy - c.cy) <= 30;
+      }).length;
+      var isRage = nearbyRapid >= 3;
+
+      var text = (el.textContent || '').trim().substring(0, 50).toLowerCase();
+      var trackEl = el.closest ? el.closest('[data-track]') : null;
+      var trackData = trackEl && trackEl.dataset ? trackEl.dataset.track : '';
+      var altEl = el.closest ? el.closest('[alt]') : null;
+      var alt = altEl ? altEl.getAttribute('alt') : '';
+      var label = trackData || text || alt || (isRage ? tag : '');
+
+      var cmpMeta = findClickedComponentMeta(el);
+      var cmpAlreadyFired = cmpMeta && cmpMeta.interactive && cmpMeta.interactive.dataset.sfplCmpJustClicked === '1';
+      if (cmpAlreadyFired) {
+        cmpMeta.interactive.dataset.sfplCmpJustClicked = '';
+      }
+
+      if (label || isRage || cmpMeta) {
+        var vw = window.innerWidth || 0;
+        var vh = window.innerHeight || 0;
+        var clickParams = {
+          firsttext: label || tag,
+          x: Math.round(e.pageX || cx),
+          y: Math.round(e.pageY || cy),
+          vx: vw > 0 ? +(cx / vw).toFixed(4) : 0,
+          vy: vh > 0 ? +(cy / vh).toFixed(4) : 0,
+          tag: tag
+        };
+        var idOwner = el.id ? el : (el.closest ? el.closest('[id]') : null);
+        if (idOwner && idOwner.id) clickParams.el_id = String(idOwner.id).substring(0, 64);
+        var anchor = el.closest ? el.closest('a') : null;
+        if (anchor && anchor.href) clickParams.href = String(anchor.href).substring(0, 300);
+        if (isRage) clickParams.rage = 1;
+
+        var evt = { ename: 'click', etyp: 'engagement', params: clickParams };
+        if (cmpMeta && cmpMeta.xid && cmpMeta.arm_id && !cmpAlreadyFired) {
+          evt.cid = cmpMeta.cid;
+          evt.client_xid = cmpMeta.xid;
+          evt.client_arm_id = cmpMeta.arm_id;
+          evt.decision_id = cmpMeta.decision_id || '';
+          evt.sync_bandit = true;
+        }
+        track(evt);
+      }
+
+      // SSR CMS article CTA click -> fire bandit conversion reward (avoiding duplicate if client resolveCms bound it)
+      var cmsCtaEl = el.closest ? el.closest('[data-sfpl-cms-cta]') : null;
+      if (cmsCtaEl && !(el.closest && el.closest('[data-sfpl-cms-root]'))) {
+        var cmsDiv = document.querySelector('[data-sfpl-cms-tracking]');
+        var cmsScr = !cmsDiv ? document.querySelector('script[type="application/sfpl+cms-tracking"]') : null;
+        var raw = cmsDiv ? cmsDiv.getAttribute('data-sfpl-cms-tracking') : (cmsScr ? cmsScr.getAttribute('data') : '');
+        if (raw) {
+          try {
+            var cms = JSON.parse(raw);
+            if (cms && cms.xid && cms.arm_id) {
+              track({
+                ename: 'conversion',
+                etyp: 'conversion',
+                score: 1,
+                client_xid: cms.xid,
+                client_arm_id: cms.arm_id,
+                decision_id: cms.decision_id || '',
+                sync_bandit: true
+              });
+            }
+          } catch (_) {}
+        }
+      }
+    });
+  }
+
+  // ─── Attach Public SDK Methods & Drain Pre-Load Queue ───────────────────────
+  track.__unified = true;
+  track.version = TRACKER_VERSION;
+  track.init = initTracker;
   track.decide = decide;
   track.resolveCms = resolveCms;
+  track.autoHydrate = autoHydrateBanditAndCms;
   track.setUser = setTrackerUser;
+  track.setConsent = setConsent;
+  track.isConsentAllowed = isConsentAllowed;
+  track.hasCookieDirective = function () { return HAS_COOKIE_DIRECTIVE; };
   track.getVisitorId = getOrSetVisitorId;
+  track.getSessionId = getSessionId;
+  track.rotateSessionId = rotateSessionId;
+  track.rememberComponent = rememberComponent;
+  track.getComponents = getComponentsSnapshot;
+  track.getComponentId = getPrimaryComponentId;
+  track.observeImpression = observeViewportImpression;
+  track.resetPageEngagement = resetPageEngagement;
+  track.flushPageEngagement = flushPageEngagement;
+  track.getTrackerUrl = function () { return TRACKER_URL; };
   track.getTrackerHost = function () { return TRACKER_HOST; };
   track.getDomainKey = function () { return DOMAIN_KEY; };
   track.getEffectiveOrg = getEffectiveOrg;
+  track.getEffectiveOid = getEffectiveOid;
   track.getActiveExperiments = function () { return Object.assign({}, activePageExperiments); };
 
+  window.__SFPL_TR_LOADED__ = true;
   window.track = track;
   window._track = track;
   window._sfpl = Object.assign(window._sfpl || {}, {
     track: track,
+    init: initTracker,
     decide: decide,
     resolveCms: resolveCms,
+    autoHydrate: autoHydrateBanditAndCms,
     setUser: setTrackerUser,
+    setConsent: setConsent,
+    isConsentAllowed: isConsentAllowed,
     getVisitorId: getOrSetVisitorId,
+    getSessionId: getSessionId,
+    rotateSessionId: rotateSessionId,
+    rememberComponent: rememberComponent,
+    getComponents: getComponentsSnapshot,
+    getComponentId: getPrimaryComponentId,
+    resetPageEngagement: resetPageEngagement,
+    flushPageEngagement: flushPageEngagement,
+    getTrackerUrl: track.getTrackerUrl,
     getTrackerHost: track.getTrackerHost,
     getDomainKey: track.getDomainKey,
+    getEffectiveOrg: getEffectiveOrg
   });
-})(window, document);
+
+  initTracker();
+
+  // Drain any queued calls placed before `tr.js` finished loading.
+  if (preQueue.length) {
+    preQueue.forEach(function (item) {
+      try {
+        if (Array.isArray(item)) {
+          var method = item[0];
+          var args = item.slice(1);
+          if (typeof method === 'string' && typeof track[method] === 'function') {
+            track[method].apply(null, args);
+          } else if (typeof method === 'object' && method !== null) {
+            track(method);
+          }
+        } else if (item && typeof item === 'object') {
+          track(item);
+        }
+      } catch (_) {}
+    });
+  }
+})(typeof window !== 'undefined' ? window : null, typeof document !== 'undefined' ? document : null);

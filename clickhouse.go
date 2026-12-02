@@ -2156,6 +2156,7 @@ func (i *ClickhouseService) writeEvent(ctx context.Context, w *WriteArgs, v map[
 			"gaid", "idfa", "msid", "fbid", "country", "region", "city", "zip", "culture",
 			"ref", "aff", "arm_id", "mcid", "browser", "device", "os", "tz", "vp", "targets", "rid", "relation",
 			"rcode", "ename", "source", "content", "medium", "campaign", "term", "v1",
+			"bandit_targets", "dkey",
 		}
 		for _, field := range excludeFields {
 			delete(*params, field)
@@ -2453,6 +2454,9 @@ func (i *ClickhouseService) writeEvent(ctx context.Context, w *WriteArgs, v map[
 			}, v); xerr != nil && i.AppConfig.Debug {
 			fmt.Println("CH[events]:", xerr)
 		}
+
+		// Mirror component & bandit reward events (`bandit_targets`) into `sfpla.bandit_events`.
+		i.writeBanditEvents(w, v, oid, uid, getStringValue(v["vid"]), hhash, updated)
 	}
 
 	// Record visitor interests (TWO-DIMENSIONAL: audience + content tags)

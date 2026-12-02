@@ -92,6 +92,7 @@ func NewTlsCertManager(db, table string, certRefresh time.Duration, siteTable st
 		challenges:   map[string]string{},
 		sites:        map[string]SiteConfig{},
 		siteByTrk:    map[string]SiteConfig{},
+		siteByOid:    map[string]SiteConfig{},
 	}
 }
 

@@ -62,6 +62,17 @@ var DefaultBatchConfigs = map[string]BatchConfig{
 		RetryBackoffMs:    100,
 		EnableCompression: true,
 	},
+	"bandit_events": {
+		TableName:         "bandit_events",
+		Strategy:          StrategyHybridBatch,
+		MaxBatchSize:      1000,
+		MaxBatchTime:      3 * time.Second,
+		MaxMemoryMB:       16,
+		Priority:          2,
+		RetryAttempts:     3,
+		RetryBackoffMs:    100,
+		EnableCompression: true,
+	},
 	// NOTE: events_recent is a VIEW, not a table - cannot batch insert to views
 	// All events are written to the events table
 	"mthreads": {

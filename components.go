@@ -155,7 +155,7 @@ func componentsResolveHandler(w http.ResponseWriter, r *http.Request) {
 					chosenArm = stickyArm
 					mode = "sticky"
 					decisionID = stableDecisionID(vid, cid, stickyArm)
-					setStickyCookie(w, cid, stickyArm)
+					setStickyCookie(w, r, cid, stickyArm)
 				}
 			}
 			if mode == "canonical" {
@@ -165,7 +165,7 @@ func componentsResolveHandler(w http.ResponseWriter, r *http.Request) {
 					chosenArm = sampleArm
 					mode = "thompson_sampling"
 					decisionID = randomHex16()
-					setStickyCookie(w, cid, chosenArm)
+					setStickyCookie(w, r, cid, chosenArm)
 				}
 			}
 		}
@@ -286,13 +286,27 @@ func readStickyCookie(r *http.Request, cid string) string {
 	return ""
 }
 
-func setStickyCookie(w http.ResponseWriter, cid, arm string) {
-	// Simplification: one cookie carrying the most recent cid:arm pair. Good
-	// enough for sticky-assignment on the tr edge; x-1's richer sticky store is
-	// the source of truth when the site resolves server-side.
+func setStickyCookie(w http.ResponseWriter, r *http.Request, cid, arm string) {
+	// Merge into existing `_sfpl_cmp` cookie (`cid:arm;cid2:arm2`) so multiple
+	// components across pages preserve sticky assignment simultaneously.
+	pairs := make([]string, 0, 8)
+	if r != nil {
+		if c, err := r.Cookie(componentsCookieName); err == nil && c.Value != "" {
+			for _, pair := range strings.Split(c.Value, ";") {
+				parts := strings.SplitN(pair, ":", 2)
+				if len(parts) == 2 && parts[0] != "" && parts[0] != cid {
+					pairs = append(pairs, parts[0]+":"+parts[1])
+				}
+			}
+		}
+	}
+	if len(pairs) >= 7 {
+		pairs = pairs[len(pairs)-7:]
+	}
+	pairs = append(pairs, fmt.Sprintf("%s:%s", cid, arm))
 	http.SetCookie(w, &http.Cookie{
 		Name:     componentsCookieName,
-		Value:    fmt.Sprintf("%s:%s", cid, arm),
+		Value:    strings.Join(pairs, ";"),
 		Path:     "/",
 		MaxAge:   30 * 24 * 3600,
 		HttpOnly: false,

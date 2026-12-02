@@ -552,7 +552,7 @@ var (
 	regexCount       = regexp.MustCompile(`\.count\.(.*)`)
 	regexUpdate      = regexp.MustCompile(`\.update\.(.*)`)
 	regexFilterUrl   = regexp.MustCompile(`(.*)`)
-	regexInternalURI = regexp.MustCompile(`.*(/tr/|/img/|/pub/|/str/|/rdr/|/xrdr/)v[0-9]+.*`) //TODO: MUST FILTER INTERNAL ROUTES, UPDATE IF ADDING A NEW ROUTE, PROXY OK!!!
+	regexInternalURI = regexp.MustCompile(`(.*(/tr/|/img/|/pub/|/str/|/rdr/|/xrdr/)v[0-9]+.*|^/(tr|cmp|sfpl-cmp)\.js$)`) //TODO: MUST FILTER INTERNAL ROUTES, UPDATE IF ADDING A NEW ROUTE, PROXY OK!!!
 	regexUtmPrefix   = regexp.MustCompile(`utm_`)
 )
 
@@ -1006,6 +1006,11 @@ func main() {
 			componentsResolveHandler(w, r)
 			return
 		}
+		// Universal tracker & component SDK scripts (/tr.js, /cmp.js, /sfpl-cmp.js).
+		if scriptName, ok := isTrackerScriptPath(r.URL.Path); ok {
+			serveTrackerScript(&configuration, w, r, scriptName)
+			return
+		}
 		select {
 		case <-connc:
 			if apiProxy != nil {
@@ -1192,11 +1197,14 @@ func main() {
 	// Serves component variants from the CDN when x-1 is down. The sfpl-cmp.js
 	// SDK (served below) fetches this for JS-only sites; SSR sites use x-1.
 	http.HandleFunc("/tr/"+apiVersion+"/components/resolve", componentsResolveHandler)
+	http.HandleFunc("/tr/"+apiVersion+"/tr.js", func(w http.ResponseWriter, r *http.Request) {
+		serveTrackerScript(&configuration, w, r, "tr.js")
+	})
+	http.HandleFunc("/tr/"+apiVersion+"/cmp.js", func(w http.ResponseWriter, r *http.Request) {
+		serveTrackerScript(&configuration, w, r, "cmp.js")
+	})
 	http.HandleFunc("/tr/"+apiVersion+"/sfpl-cmp.js", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=300")
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		http.StripPrefix("/tr/"+apiVersion+"/", fs).ServeHTTP(w, r)
+		serveTrackerScript(&configuration, w, r, "cmp.js")
 	})
 
 	//////////////////////////////////////// Track Lifetime Value
@@ -1905,7 +1913,7 @@ func trackWithArgs(c *Configuration, w *http.ResponseWriter, r *http.Request, wa
 				for bpi := range b {
 					lbpi := strings.ToLower(bpi)
 					switch lbpi {
-					case "ehash", "bhash":
+					case "ehash", "bhash", "dkey":
 						j[lbpi] = b[bpi]
 					default:
 						if bpiv, ok := b[bpi].(string); ok {
@@ -1934,6 +1942,35 @@ func trackWithArgs(c *Configuration, w *http.ResponseWriter, r *http.Request, wa
 	}
 	if wargs.Host == "" {
 		wargs.Host = getHost(r)
+	}
+	// Auto-populate tenant `oid` & default `org` from the CNAME / site_configs cache
+	// when a site loads `https://tr.<tenant>/tr.js` without an explicit `oid` param.
+	if gTlsCertMgr != nil {
+		oidVal := strings.TrimSpace(getStringValue(j["oid"]))
+		if oidVal == "" || oidVal == "00000000-0000-0000-0000-000000000000" {
+			lookupHost := wargs.Host
+			if th := strings.TrimSpace(getStringValue(j["thost"])); th != "" {
+				lookupHost = th
+			}
+			siteCfg, ok := gTlsCertMgr.ResolveHost(lookupHost)
+			if !ok {
+				if sh := strings.TrimSpace(getStringValue(j["shost"])); sh != "" {
+					siteCfg, ok = gTlsCertMgr.ResolveHost(sh)
+				}
+			}
+			if ok && siteCfg.OID != "" {
+				j["oid"] = strings.ToLower(siteCfg.OID)
+				if u, err := parseUUIDString(siteCfg.OID); err == nil {
+					wargs.OrgID = &u
+				}
+				if strings.TrimSpace(getStringValue(j["org"])) == "" && siteCfg.Org != "" {
+					j["org"] = strings.ToLower(siteCfg.Org)
+				}
+				if strings.TrimSpace(getStringValue(j["app"])) == "" && siteCfg.Org != "" {
+					j["app"] = strings.ToLower(siteCfg.Org)
+				}
+			}
+		}
 	}
 	if c.Debug {
 		fmt.Printf("[EVENT] %s\n", wargs)
