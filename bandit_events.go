@@ -217,7 +217,11 @@ func (i *ClickhouseService) writeBanditEvents(
 			ctxMap["cid"] = cidVal
 			ctxMap["component_id"] = cidVal
 		}
-		for _, k := range []string{"mcid", "url", "device", "os", "tz", "culture"} {
+		for _, k := range []string{
+			"mcid", "acquisition_arm_id", "source", "medium", "campaign",
+			"content", "term", "aff", "rcode", "audience",
+			"url", "device", "os", "tz", "culture",
+		} {
 			if sv := strings.TrimSpace(getStringValue(v[k])); sv != "" {
 				ctxMap[k] = sv
 			}

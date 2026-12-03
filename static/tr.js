@@ -3,20 +3,51 @@
  * https://github.com/sfproductlabs/tracker
  *
  * Single zero-dependency script served from `https://tr.<tenant>/tr.js` (or `/tr/v1/tr.js`).
- * Works identically across SSR MPA sites (Jinja/FastAPI), Next.js/React SPAs, and static pages
- * with zero hardcoded tenant OIDs or domains.
+ * Works identically across SSR MPA sites (Jinja/FastAPI), Next.js/React SPAs, and static pages.
  *
- * Features:
- *   1. Auto-discovers tracker origin from `window._sfpl`, `data-tracker-host`, or script `src`.
- *   2. Persists RFC-4122 UUID `vid`, 30-min rolling `sid`, `uid`, `oid`, `org`, UTMs, click IDs
- *      (`gclid`, `fbclid`, `msclkid`), CMS params, and component decisions (`cid` / `component_id`)
- *      in BOTH `localStorage` and shared root-domain 1st-party cookies (never polluting URLs with `?sfpl_cmp=`).
- *   3. Attaches stored `cid` (`component_id`), `components`, and `client_experiments` to EVERY event,
- *      plus `bandit_targets` so Go tracker writes impressions/clicks/conversions/purchases directly
- *      into `sfpla.bandit_events`.
- *   4. Scroll depth (`max_scroll_pct`), active dwell (`active_ms`), rage-click detection (`rage: 1`),
- *      and normalized viewport click-heatmap coordinates (`x`, `y`, `vx`, `vy`, `firsttext`, `el_id`, `href`).
- *   5. Client Bandit (`track.decide`) + Headless Bandit CMS (`track.resolveCms`) + SPA route tracking.
+ * ─── Instantiation Examples ──────────────────────────────────────────────────
+ *   <!-- Minimal (auto-discovers oid, org, domainKey, trackerUrl from CNAME `tr.<domain>`): -->
+ *   <script defer src="https://tr.evilpet.app/tr.js"
+ *           data-skip-prefixes="/results,/submissions,/queue,/operator,/admin,/report"></script>
+ *
+ *   <!-- Explicit attributes + USA opt-out cookie directive (e.g. actgreen.org): -->
+ *   <script defer src="https://tr.actgreen.org/tr.js"
+ *           data-oid="95d71e68-5e66-11f0-abf1-1e1480865e16"
+ *           data-org="actgreen"
+ *           data-cookie-directive="1"
+ *           data-manual-pageview="1"></script>
+ *
+ * ─── Persisted Attribution & Session Parameters (Cookies + localStorage + sessionStorage) ───
+ * Every landing URL param, SSR CMS tracking param, and Component Bandit decision is persisted
+ * individually in 1st-party root-domain cookies (`document.cookie`), `localStorage` (`sfpl_<key>`
+ * + `sfpl_session_vars`), and `sessionStorage` (`sfpl_<key>` + `sfpl_session_vars`), then
+ * automatically passed through EVERY subsequent event (`load`, `reroute`, `click`, `page_exit`,
+ * `impression`, `signup`, `conversion`, `purchase` / `Invoiced`):
+ *
+ *   - Identity & Session : `vid` (UUID, 99999d), `sid` (UUID, 30m idle rotation), `uid`, `oid`, `org`
+ *   - Paid & Meta-Camp   : `mcid` (meta-campaign ID), `arm_id`, `acquisition_arm_id`, `xid`, `ver` (`?ver=` or `?v=`)
+ *   - On-Site Bandits    : `cid` / `component_id` (from `cmp.js`), `decision_id`, `dkey`, `split`, `sink`
+ *   - Messaging & Refer  : `tid` (thread ID), `rid` (redirect ID), `aff`, `rcode`, `ref` (referral UUID)
+ *   - UTMs (stripped)    : `utm_source`->`source`, `utm_medium`->`medium`, `utm_campaign`->`campaign`,
+ *                          `utm_content`->`content`, `utm_term`->`term`, `campaign_id`, `ad_id`, `adset_id`
+ *   - Ad Click IDs       : `gclid`/`wbraid`/`gbraid`->`gaid` (`_ga_gclid`), `fbclid`->`fbid` (`_fbc`),
+ *                          `msclkid`->`msid` (`_uetmsclkid`), `idfa`, `ttclid`, `li_fat_id`, `twclid`
+ *   - Custom Context     : Any extra landing/CMS params (e.g. `?audience=cto&project=rainforest`)
+ *                          stored in `qps` cookie + `sfpl_session_vars` and echoed in `event` & `event.params`.
+ *
+ * ─── Landing URL & Event Examples ────────────────────────────────────────────
+ *   // 1. User lands from an ad / short-link / meta-campaign:
+ *   //    https://actgreen.org/articles/kelp?utm_source=meta&utm_medium=cpc&mcid=74deb610&xid=kelp_v1&arm_id=1&ver=1&audience=donor
+ *   //    -> `mcid`, `xid`, `arm_id`, `ver`, `source`, `medium`, `audience` are saved in cookies + localStorage.
+ *
+ *   // 2. User navigates to `/discover` -> `/project/actgreen` -> fires client conversion/purchase:
+ *   window.track({ ename: 'signup', etyp: 'conversion', score: 1 });
+ *   window.track({ ename: 'purchase', etyp: 'purchase', score: 49.99, revenue: 49.99 });
+ *   //    -> Automatically carries `mcid`, `xid`, `arm_id`, `acquisition_arm_id`, `cid`, `ver`, `vid`, `sid`, `oid`, `audience`!
+ *
+ *   // 3. Read all persisted attribution fields for Stripe metadata or server-side `/tr/v1/str/` POST:
+ *   const attr = window.track.getAttribution();
+ *   // -> { vid, sid, uid, oid, org, mcid, xid, arm_id, acquisition_arm_id, cid, ver, decision_id, source, medium, campaign, ... }
  */
 (function (window, document) {
   'use strict';
@@ -58,12 +89,15 @@
     ORG:         'oid',
     ORG_SLUG:    'org',
     AUTH:        'jwt',
+    LAST_URL:    '__tr_last',
     REFERRAL:    'ref',
     LAST_ACTIVE: 'la',
     COMPONENT:   'cid',
     EXPERIMENT:  'xid',
     VER:         'ver',
     ARM_ID:      'arm_id',
+    ACQ_ARM_ID:  'acquisition_arm_id',
+    DECISION_ID: 'decision_id',
     MCID:        'mcid',
     AFF:         'aff',
     SOURCE:      'source',
@@ -76,12 +110,20 @@
     QPS:         'qps'
   }, cfg.cookies || {});
 
-  var QP_COOKIES = ['cid', 'xid', 'ver', 'arm_id', 'mcid', 'aff', 'source', 'medium', 'campaign', 'content', 'term'];
+  // Every key in PERSISTED_ATTR_KEYS is persisted individually in 1st-party cookies + localStorage + sessionStorage
+  // AND automatically attached to every tracked event.
   var PERSISTED_ATTR_KEYS = [
-    'cid', 'xid', 'ver', 'arm_id', 'acquisition_arm_id', 'decision_id',
-    'mcid', 'tid', 'split', 'sink', 'rcode', 'ref', 'aff',
-    'source', 'medium', 'campaign', 'content', 'term'
+    'mcid', 'xid', 'arm_id', 'acquisition_arm_id', 'cid', 'ver', 'decision_id',
+    'tid', 'rid', 'split', 'sink', 'rcode', 'ref', 'aff',
+    'source', 'medium', 'campaign', 'campaign_id', 'ad_id', 'adset_id',
+    'content', 'term', 'audience', 'idfa', 'ttclid', 'li_fat_id', 'twclid'
   ];
+  var QP_COOKIES = PERSISTED_ATTR_KEYS;
+  // Event-scoped fields must never be sticky across later pageviews/clicks if present on a redirect URL
+  var EVENT_SCOPED_ONLY_KEYS = {
+    ename: 1, etyp: 1, score: 1, revenue: 1, duration: 1,
+    first: 1, url: 1, last: 1, gu: 1, afk: 1, created: 1, w: 1, h: 1
+  };
   var SENSITIVE_PARAM_DENYLIST = {
     ptyp: 1, token: 1, accesstoken: 1, accessToken: 1, refreshtoken: 1, refreshToken: 1,
     auth: 1, jwt: 1, password: 1, pwd: 1, secret: 1, code: 1, state: 1,
@@ -371,11 +413,11 @@
     var clean = {};
     var qpPairs = [];
     Object.keys(varsObj).forEach(function (k) {
-      if (!k || k === '__ts' || SENSITIVE_PARAM_DENYLIST[k]) return;
+      if (!k || k === '__ts' || SENSITIVE_PARAM_DENYLIST[k] || EVENT_SCOPED_ONLY_KEYS[k]) return;
       var v = varsObj[k];
       if (v == null || v === '' || typeof v === 'object') return;
       clean[k] = v;
-      if (qpPairs.length < 24) {
+      if (qpPairs.length < 32) {
         qpPairs.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));
       }
     });
@@ -385,17 +427,30 @@
     if (qpPairs.length) {
       setCookie(C.QPS, qpPairs.join('&'), COOKIE_EXPIRY);
     }
-    QP_COOKIES.forEach(function (k) {
+    PERSISTED_ATTR_KEYS.forEach(function (k) {
       if (clean[k] != null && clean[k] !== '') {
         setStored(k, clean[k], COOKIE_EXPIRY);
       }
     });
-    PERSISTED_ATTR_KEYS.forEach(function (k) {
-      if (clean[k] != null && clean[k] !== '') {
-        ssSet('sfpl_' + k, String(clean[k]));
-        lsSet('sfpl_' + k, String(clean[k]));
-      }
+  }
+
+  function getAttribution() {
+    var vars = loadSessionVars();
+    var out = Object.assign({}, vars, {
+      vid: getOrSetVisitorId(),
+      sid: getSessionId(),
+      uid: getStored(C.USER) || '',
+      oid: getEffectiveOid() || '',
+      org: getEffectiveOrg() || '',
+      cid: vars.cid || getPrimaryComponentId() || '',
+      gaid: getStored('_ga_gclid') || getCookie('_ga') || vars.gaid || '',
+      fbid: getStored('_fbc') || getCookie('_fbp') || vars.fbid || '',
+      msid: getStored('_uetmsclkid') || getCookie('MUID') || vars.msid || ''
     });
+    Object.keys(out).forEach(function (k) {
+      if (out[k] === '' || out[k] == null) delete out[k];
+    });
+    return out;
   }
 
   // ─── Cookie Directive / Consent Control (Default = Always Allowed) ──────────
@@ -1007,18 +1062,24 @@
 
       // 3) Live URL query params (just-in-time ad/link params win & update persisted sessionVars)
       var qps = parseQueryPairs(window.location.search);
-      if (qps.gclid) { json.gaid = qps.gclid; setStored('_ga_gclid', qps.gclid, COOKIE_EXPIRY); }
+      var gclidVal = qps.gclid || qps.wbraid || qps.gbraid;
+      if (gclidVal) { json.gaid = gclidVal; setStored('_ga_gclid', gclidVal, COOKIE_EXPIRY); }
       if (qps.fbclid) { json.fbid = qps.fbclid; setStored('_fbc', 'fb.1.' + Date.now() + '.' + qps.fbclid, COOKIE_EXPIRY); }
       if (qps.msclkid) { json.msid = qps.msclkid; setStored('_uetmsclkid', qps.msclkid, COOKIE_EXPIRY); }
+      if (qps.oid && isUuid(qps.oid)) { setStored(C.ORG, qps.oid, VISITOR_EXPIRY); }
       Object.keys(qps).forEach(function (k) {
+        if (EVENT_SCOPED_ONLY_KEYS[k]) {
+          if (json[k] === undefined && k !== 'gu') json[k] = qps[k];
+          return;
+        }
         sessionVars[k] = qps[k];
       });
 
-      // 4) Referrer chain & URL
-      json.last = input.last || getStored(C.REFERRAL) || document.referrer || '';
+      // 4) Referrer chain & URL (uses C.LAST_URL = '__tr_last' so `?ref=<uuid>` referral param is never overwritten!)
+      json.last = input.last || getStored(C.LAST_URL) || document.referrer || '';
       json.url = input.url || window.location.href;
       if (json.ename === 'load' || json.ename === 'page_view' || json.ename === 'reroute') {
-        setStored(C.REFERRAL, json.url, 1);
+        setStored(C.LAST_URL, json.url, 1);
       }
 
       // 5) Persist merged sessionVars & hydrate `json` across all subsequent clicks/pages
@@ -1670,6 +1731,7 @@
   track.getComponentId = getPrimaryComponentId;
   track.getSessionVars = loadSessionVars;
   track.setSessionVars = saveSessionVars;
+  track.getAttribution = getAttribution;
   track.observeImpression = observeViewportImpression;
   track.resetPageEngagement = resetPageEngagement;
   track.flushPageEngagement = flushPageEngagement;
@@ -1700,6 +1762,7 @@
     getComponentId: getPrimaryComponentId,
     getSessionVars: loadSessionVars,
     setSessionVars: saveSessionVars,
+    getAttribution: getAttribution,
     resetPageEngagement: resetPageEngagement,
     flushPageEngagement: flushPageEngagement,
     getTrackerUrl: track.getTrackerUrl,
