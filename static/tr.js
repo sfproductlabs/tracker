@@ -77,6 +77,20 @@
   }, cfg.cookies || {});
 
   var QP_COOKIES = ['cid', 'xid', 'ver', 'arm_id', 'mcid', 'aff', 'source', 'medium', 'campaign', 'content', 'term'];
+  var PERSISTED_ATTR_KEYS = [
+    'cid', 'xid', 'ver', 'arm_id', 'acquisition_arm_id', 'decision_id',
+    'mcid', 'tid', 'split', 'sink', 'rcode', 'ref', 'aff',
+    'source', 'medium', 'campaign', 'content', 'term'
+  ];
+  var SENSITIVE_PARAM_DENYLIST = {
+    ptyp: 1, token: 1, accesstoken: 1, accessToken: 1, refreshtoken: 1, refreshToken: 1,
+    auth: 1, jwt: 1, password: 1, pwd: 1, secret: 1, code: 1, state: 1,
+    payment_intent: 1, payment_intent_client_secret: 1,
+    setup_intent: 1, setup_intent_client_secret: 1, redirect_status: 1,
+    sfpl_cmp: 1
+  };
+  var SESSION_VARS_KEY = 'sfpl_session_vars';
+  var LAST_EVENT_TS_KEY = 'sfpl_last_event_ts';
   var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   var COMPONENTS_LS_KEY = 'sfpl_components';
   var COMPONENTS_COOKIE = '_sfpl_cmp';
@@ -202,6 +216,18 @@
     } catch (_) {}
   }
 
+  function ssGet(key) {
+    try { return window.sessionStorage ? window.sessionStorage.getItem(key) : null; } catch (_) { return null; }
+  }
+
+  function ssSet(key, val) {
+    try {
+      if (!window.sessionStorage) return;
+      if (val == null || val === '') window.sessionStorage.removeItem(key);
+      else window.sessionStorage.setItem(key, String(val));
+    } catch (_) {}
+  }
+
   function getCookie(name) {
     if (!name) return '';
     try {
@@ -236,11 +262,19 @@
   function getStored(name) {
     var fromCookie = getCookie(name);
     if (fromCookie) {
+      ssSet('sfpl_' + name, fromCookie);
       lsSet('sfpl_' + name, fromCookie);
       return fromCookie;
     }
+    var fromSs = ssGet('sfpl_' + name) || '';
+    if (fromSs) {
+      lsSet('sfpl_' + name, fromSs);
+      setCookie(name, fromSs, COOKIE_EXPIRY);
+      return fromSs;
+    }
     var fromLs = lsGet('sfpl_' + name) || '';
     if (fromLs) {
+      ssSet('sfpl_' + name, fromLs);
       setCookie(name, fromLs, COOKIE_EXPIRY);
     }
     return fromLs;
@@ -250,7 +284,118 @@
     if (!name || value == null || value === '') return;
     var s = String(value);
     setCookie(name, s, days || COOKIE_EXPIRY);
+    ssSet('sfpl_' + name, s);
     lsSet('sfpl_' + name, s);
+  }
+
+  function parseQueryPairs(rawSearch) {
+    var out = {};
+    if (!rawSearch) return out;
+    try {
+      var clean = String(rawSearch).replace(/^\?/, '');
+      new URLSearchParams(clean).forEach(function (v, rawKey) {
+        if (!rawKey || v == null || v === '') return;
+        if (SENSITIVE_PARAM_DENYLIST[rawKey]) return;
+        var k = rawKey.replace(/^utm_/i, '');
+        if (SENSITIVE_PARAM_DENYLIST[k]) return;
+        out[k] = v;
+      });
+    } catch (_) {}
+    if (out.v !== undefined && out.ver === undefined) {
+      out.ver = out.v;
+    }
+    delete out.v;
+    if (out.type !== undefined) {
+      out.qtype = out.type;
+      delete out.type;
+    }
+    return out;
+  }
+
+  function loadSessionVars() {
+    var merged = {};
+    // 1) Legacy C.QPS query-string cookie (for seamless upgrade from older track.js)
+    var qpsCookie = getCookie(C.QPS);
+    if (qpsCookie) {
+      Object.assign(merged, parseQueryPairs(qpsCookie));
+    }
+    // 2) Legacy __tr_exp JSON cookie (from older secops tr.js)
+    var legacyExp = getCookie('__tr_exp') || lsGet('__tr_exp');
+    if (legacyExp) {
+      try {
+        var parsedExp = JSON.parse(legacyExp);
+        if (parsedExp && typeof parsedExp === 'object') Object.assign(merged, parsedExp);
+      } catch (_) {}
+    }
+    // 3) Persistent localStorage bag (30-day TTL)
+    var lsRaw = lsGet(SESSION_VARS_KEY);
+    if (lsRaw) {
+      try {
+        var lsObj = JSON.parse(lsRaw);
+        if (lsObj && typeof lsObj === 'object') {
+          if (!lsObj.__ts || Date.now() - Number(lsObj.__ts) <= COMPONENT_TTL_MS) {
+            var copyLs = Object.assign({}, lsObj);
+            delete copyLs.__ts;
+            Object.assign(merged, copyLs);
+          }
+        }
+      } catch (_) {}
+    }
+    // 4) Active-tab sessionStorage bag (highest fidelity within tab)
+    var ssRaw = ssGet(SESSION_VARS_KEY);
+    if (ssRaw) {
+      try {
+        var ssObj = JSON.parse(ssRaw);
+        if (ssObj && typeof ssObj === 'object') {
+          delete ssObj.__ts;
+          Object.assign(merged, ssObj);
+        }
+      } catch (_) {}
+    }
+    // 5) Pre-router stashed `_sfpl_qs` in sessionStorage (if an app stashed initial search before routing)
+    var stashedQs = ssGet('_sfpl_qs');
+    if (stashedQs) {
+      Object.assign(merged, parseQueryPairs(stashedQs));
+    }
+    PERSISTED_ATTR_KEYS.forEach(function (k) {
+      if (merged[k] === undefined) {
+        var sv = getStored(k);
+        if (sv) merged[k] = sv;
+      }
+    });
+    return merged;
+  }
+
+  function saveSessionVars(varsObj) {
+    if (!varsObj || typeof varsObj !== 'object') return;
+    var clean = {};
+    var qpPairs = [];
+    Object.keys(varsObj).forEach(function (k) {
+      if (!k || k === '__ts' || SENSITIVE_PARAM_DENYLIST[k]) return;
+      var v = varsObj[k];
+      if (v == null || v === '' || typeof v === 'object') return;
+      clean[k] = v;
+      if (qpPairs.length < 24) {
+        qpPairs.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));
+      }
+    });
+    if (!Object.keys(clean).length) return;
+    ssSet(SESSION_VARS_KEY, JSON.stringify(clean));
+    lsSet(SESSION_VARS_KEY, JSON.stringify(Object.assign({ __ts: Date.now() }, clean)));
+    if (qpPairs.length) {
+      setCookie(C.QPS, qpPairs.join('&'), COOKIE_EXPIRY);
+    }
+    QP_COOKIES.forEach(function (k) {
+      if (clean[k] != null && clean[k] !== '') {
+        setStored(k, clean[k], COOKIE_EXPIRY);
+      }
+    });
+    PERSISTED_ATTR_KEYS.forEach(function (k) {
+      if (clean[k] != null && clean[k] !== '') {
+        ssSet('sfpl_' + k, String(clean[k]));
+        lsSet('sfpl_' + k, String(clean[k]));
+      }
+    });
   }
 
   // ─── Cookie Directive / Consent Control (Default = Always Allowed) ──────────
@@ -277,9 +422,14 @@
     if (!ok) {
       // Clear stored tracking identifiers on explicit opt-out when directive is active
       lsSet(COMPONENTS_LS_KEY, '');
+      lsSet(SESSION_VARS_KEY, '');
+      ssSet(SESSION_VARS_KEY, '');
       lsSet('sfpl_cid', '');
       lsSet('sfpl_vid', '');
       lsSet('sfpl_sid', '');
+      ssSet('sfpl_cid', '');
+      ssSet('sfpl_vid', '');
+      ssSet('sfpl_sid', '');
       storedComponents = {};
       activePageExperiments = {};
     }
@@ -288,11 +438,12 @@
 
   // ─── Visitor & Session Identity (RFC-4122 UUIDs) ────────────────────────────
   function getOrSetVisitorId() {
-    var vid = getCookie(C.VISITOR) || lsGet('sfpl_vid') || lsGet('__tr_vid') || '';
+    var vid = getCookie(C.VISITOR) || ssGet('sfpl_vid') || lsGet('sfpl_vid') || lsGet('__tr_vid') || '';
     if (!isUuid(vid)) {
       vid = uuid();
     }
     setCookie(C.VISITOR, vid, VISITOR_EXPIRY);
+    ssSet('sfpl_vid', vid);
     lsSet('sfpl_vid', vid);
     return vid;
   }
@@ -300,14 +451,16 @@
   function rotateSessionId() {
     var sid = uuid();
     setCookie(C.SESSION, sid, SESSION_DAYS);
+    ssSet('sfpl_sid', sid);
     lsSet('sfpl_sid', sid);
     return sid;
   }
 
   function getSessionId() {
-    var existing = getCookie(C.SESSION) || lsGet('sfpl_sid') || '';
+    var existing = getCookie(C.SESSION) || ssGet('sfpl_sid') || lsGet('sfpl_sid') || '';
     if (isUuid(existing)) {
       setCookie(C.SESSION, existing, SESSION_DAYS);
+      ssSet('sfpl_sid', existing);
       lsSet('sfpl_sid', existing);
       return existing;
     }
@@ -441,6 +594,12 @@
 
     if (xid && !m.preview_mode) {
       setStickyExpArm(xid, armId, decisionId);
+      // Persist component `xid` & `arm_id` as session/cookie vars when no paid-ad `mcid` owns top-level xid
+      if (!getStored(C.MCID)) {
+        setStored(C.EXPERIMENT, xid, COOKIE_EXPIRY);
+        setStored(C.ARM_ID, armId, COOKIE_EXPIRY);
+        if (decisionId) setStored('decision_id', decisionId, COOKIE_EXPIRY);
+      }
     }
     if (xid) {
       activePageExperiments[xid] = {
@@ -779,56 +938,20 @@
       consumeLegacyUrlCmpParam();
       hydrateSsrComponentBandits();
 
-      // 1) Parse URL query params (strip utm_ prefix, persist attribution params)
-      var qps = {};
-      try {
-        new URLSearchParams(window.location.search).forEach(function (v, k) {
-          qps[k.replace(/^utm_/i, '')] = v;
-        });
-      } catch (_) {}
-      ['ptyp', 'token', 'accessToken', 'refreshToken', 'sfpl_cmp'].forEach(function (k) { delete qps[k]; });
-      if (qps.v && qps.ver === undefined) qps.ver = qps.v;
-      if (qps.type) { qps.qtype = qps.type; delete qps.type; }
-      Object.keys(qps).forEach(function (k) {
-        if (!(k in json)) json[k] = qps[k];
-      });
-      QP_COOKIES.forEach(function (k) {
-        if (qps[k] != null && qps[k] !== '') setStored(k, qps[k], COOKIE_EXPIRY);
-      });
-      if (qps.gclid) { json.gaid = qps.gclid; setStored('_ga_gclid', qps.gclid, COOKIE_EXPIRY); }
-      if (qps.fbclid) { json.fbid = qps.fbclid; setStored('_fbc', 'fb.1.' + Date.now() + '.' + qps.fbclid, COOKIE_EXPIRY); }
-      if (qps.msclkid) { json.msid = qps.msclkid; setStored('_uetmsclkid', qps.msclkid, COOKIE_EXPIRY); }
+      // 1) Load persisted session & attribution vars (`sessionStorage` + `localStorage` + `C.QPS` + cookies)
+      var sessionVars = loadSessionVars();
 
-      // 2) Referrer chain & URL
-      json.last = input.last || getStored(C.REFERRAL) || document.referrer || '';
-      json.url = input.url || window.location.href;
-      if (json.ename === 'load' || json.ename === 'page_view' || json.ename === 'reroute') {
-        setStored(C.REFERRAL, json.url, 1);
-      }
-
-      // 3) SSR Article & Headless CMS tracking bootstrap
+      // 2) SSR Article & Headless CMS tracking bootstrap (layers onto sessionVars; URL params below still win)
       var articleEl = document.querySelector('[data-sfpl-article-slug]');
       if (articleEl) {
         var artSlug = articleEl.getAttribute('data-sfpl-article-slug');
         var artVer = articleEl.getAttribute('data-sfpl-article-ver');
         var artArm = articleEl.getAttribute('data-sfpl-article-arm');
         var artXid = articleEl.getAttribute('data-sfpl-article-xid');
-        if (artSlug && !json.content && !getStored(C.CONTENT)) {
-          json.content = artSlug;
-          setStored(C.CONTENT, artSlug, COOKIE_EXPIRY);
-        }
-        if (artVer != null && json.ver === undefined) {
-          json.ver = artVer;
-          setStored(C.VER, artVer, COOKIE_EXPIRY);
-        }
-        if (artArm && !json.arm_id && !getStored(C.ARM_ID)) {
-          json.arm_id = artArm;
-          setStored(C.ARM_ID, artArm, COOKIE_EXPIRY);
-        }
-        if (artXid && !json.xid && !getStored(C.EXPERIMENT)) {
-          json.xid = artXid;
-          setStored(C.EXPERIMENT, artXid, COOKIE_EXPIRY);
-        }
+        if (artSlug && !sessionVars.content) sessionVars.content = artSlug;
+        if (artVer != null && artVer !== '') sessionVars.ver = artVer;
+        if (artArm && !sessionVars.mcid) sessionVars.arm_id = artArm;
+        if (artXid && !sessionVars.mcid) sessionVars.xid = artXid;
         if (artSlug && artArm) {
           setStickyExpArm(artXid || artSlug, artArm);
           activePageExperiments[artXid || artSlug] = {
@@ -849,14 +972,27 @@
         var cms = null;
         try { cms = JSON.parse(cmsRaw); } catch (_) {}
         if (cms) {
-          if (cms.xid && !json.xid) { json.xid = cms.xid; setStored(C.EXPERIMENT, cms.xid, COOKIE_EXPIRY); }
-          if (cms.arm_id && !json.arm_id) { json.arm_id = cms.arm_id; setStored(C.ARM_ID, cms.arm_id, COOKIE_EXPIRY); }
-          if (cms.arm_id && !json.content && !getStored(C.CONTENT)) { json.content = cms.arm_id; }
-          if (cms.ver != null && json.ver === undefined) { json.ver = cms.ver; setStored(C.VER, String(cms.ver), COOKIE_EXPIRY); }
-          if (cms.mcid && !json.mcid) { json.mcid = cms.mcid; setStored(C.MCID, cms.mcid, COOKIE_EXPIRY); }
-          if (cms.acquisition_arm_id && !json.acquisition_arm_id) { json.acquisition_arm_id = cms.acquisition_arm_id; }
-          if (cms.thost) json.thost = cms.thost;
-          if (cms.dkey) json.dkey = cms.dkey;
+          var cmsParams = {};
+          try {
+            cmsParams = typeof cms.params === 'string' ? (JSON.parse(cms.params) || {}) : (cms.params || {});
+          } catch (_) { cmsParams = {}; }
+          Object.keys(cmsParams).forEach(function (ck) {
+            if (!SENSITIVE_PARAM_DENYLIST[ck] && cmsParams[ck] != null && cmsParams[ck] !== '' && sessionVars[ck] === undefined) {
+              sessionVars[ck] = cmsParams[ck];
+            }
+          });
+          if (cms.xid && !sessionVars.mcid) sessionVars.xid = cms.xid;
+          else if (cms.xid && !sessionVars.xid) sessionVars.xid = cms.xid;
+          if (cms.arm_id && !sessionVars.mcid) sessionVars.arm_id = cms.arm_id;
+          else if (cms.arm_id && !sessionVars.arm_id) sessionVars.arm_id = cms.arm_id;
+          if (cms.arm_id && !sessionVars.content) sessionVars.content = cms.arm_id;
+          if (cms.ver != null && cms.ver !== '') sessionVars.ver = String(cms.ver);
+          if (cms.mcid && !sessionVars.mcid) sessionVars.mcid = cms.mcid;
+          if (cms.acquisition_arm_id && !sessionVars.acquisition_arm_id) sessionVars.acquisition_arm_id = cms.acquisition_arm_id;
+          if (cms.decision_id && !sessionVars.decision_id) sessionVars.decision_id = cms.decision_id;
+          if (cms.dkey && !sessionVars.dkey) sessionVars.dkey = cms.dkey;
+          if (cms.thost && !json.thost) json.thost = cms.thost;
+          if (cms.dkey && !json.dkey) json.dkey = cms.dkey;
           if (cms.xid && cms.arm_id) {
             setStickyExpArm(cms.xid, cms.arm_id, cms.decision_id);
             activePageExperiments[cms.xid] = {
@@ -866,23 +1002,32 @@
               cms_path: window.location.pathname
             };
           }
-          var cmsParams = {};
-          try {
-            cmsParams = typeof cms.params === 'string' ? (JSON.parse(cms.params) || {}) : (cms.params || {});
-          } catch (_) { cmsParams = {}; }
-          if (Object.keys(cmsParams).length) {
-            json.params = Object.assign({}, cmsParams, json.params || {});
-          }
         }
       }
 
-      // 4) Restore persisted attribution params
-      QP_COOKIES.forEach(function (k) {
-        var v = getStored(k);
-        if (v && json[k] === undefined) json[k] = v;
+      // 3) Live URL query params (just-in-time ad/link params win & update persisted sessionVars)
+      var qps = parseQueryPairs(window.location.search);
+      if (qps.gclid) { json.gaid = qps.gclid; setStored('_ga_gclid', qps.gclid, COOKIE_EXPIRY); }
+      if (qps.fbclid) { json.fbid = qps.fbclid; setStored('_fbc', 'fb.1.' + Date.now() + '.' + qps.fbclid, COOKIE_EXPIRY); }
+      if (qps.msclkid) { json.msid = qps.msclkid; setStored('_uetmsclkid', qps.msclkid, COOKIE_EXPIRY); }
+      Object.keys(qps).forEach(function (k) {
+        sessionVars[k] = qps[k];
       });
 
-      // 5) Attach persistent Component ID (`cid` / `component_id`) & component map to EVERY event
+      // 4) Referrer chain & URL
+      json.last = input.last || getStored(C.REFERRAL) || document.referrer || '';
+      json.url = input.url || window.location.href;
+      if (json.ename === 'load' || json.ename === 'page_view' || json.ename === 'reroute') {
+        setStored(C.REFERRAL, json.url, 1);
+      }
+
+      // 5) Persist merged sessionVars & hydrate `json` across all subsequent clicks/pages
+      saveSessionVars(sessionVars);
+      Object.keys(sessionVars).forEach(function (k) {
+        if (json[k] === undefined) json[k] = sessionVars[k];
+      });
+
+      // 6) Attach persistent Component ID (`cid` / `component_id`) & component map to EVERY event
       var effectiveCid = json.cid || json.component_id || getPrimaryComponentId();
       if (effectiveCid) {
         json.cid = String(effectiveCid);
@@ -895,30 +1040,40 @@
           if (json.client_xid === compEntry.xid || (!json.arm_id && compEntry.arm_id)) {
             json.arm_id = compEntry.arm_id;
           }
+          if (!json.decision_id && compEntry.decision_id) {
+            json.decision_id = compEntry.decision_id;
+          }
         }
       }
       if (json.client_xid && !json.xid) json.xid = json.client_xid;
       if (json.client_arm_id && !json.arm_id) json.arm_id = json.client_arm_id;
       if (json.xid && !json.ename) json.ename = json.xid;
 
-      // 6) Session idle rotation & Visitor ID (UUIDs)
+      // 7) Session idle rotation, inter-event duration & Visitor ID (UUIDs)
       var now = Date.now();
       var la = Number(getStored(C.LAST_ACTIVE) || 0);
       json.afk = la ? Math.max(0, now - la) : 0;
       setStored(C.LAST_ACTIVE, String(now), VISITOR_EXPIRY);
       json.sid = la && json.afk < SESSION_TIMEOUT ? getSessionId() : rotateSessionId();
       json.vid = getOrSetVisitorId();
+      if (json.created === undefined) json.created = now;
+      var prevEventTs = Number(ssGet(LAST_EVENT_TS_KEY) || lsGet(LAST_EVENT_TS_KEY) || 0);
+      if (input.duration === undefined) {
+        json.duration = prevEventTs && prevEventTs <= now ? Math.max(0, now - prevEventTs) : 0;
+      }
+      ssSet(LAST_EVENT_TS_KEY, String(now));
+      lsSet(LAST_EVENT_TS_KEY, String(now));
 
-      // 7) User, Tenant OID & Sub-Org
+      // 8) User, Tenant OID & Sub-Org
       var uid = getStored(C.USER); if (uid && !json.uid) json.uid = uid;
-      var oid = getEffectiveOid(); if (oid && !json.oid) json.oid = oid;
+      var oid = getEffectiveOid(); if (oid && !json.oid) { json.oid = oid; setStored(C.ORG, oid, VISITOR_EXPIRY); }
       var orgSlug = getEffectiveOrg(json.org); if (orgSlug && !json.org) json.org = orgSlug;
 
       if (!json.thost && TRACKER_HOST) json.thost = TRACKER_HOST;
       if (!json.shost && window.location && window.location.hostname) json.shost = window.location.hostname;
       if (DOMAIN_KEY && !json.dkey) json.dkey = DOMAIN_KEY;
 
-      // 8) Ad-network click cookies & client environment
+      // 9) Ad-network click cookies & client environment
       var gaid = getStored('_ga_gclid') || getCookie('_ga'); if (gaid && !json.gaid) json.gaid = gaid;
       var fbid = getStored('_fbc') || getCookie('_fbp'); if (fbid && !json.fbid) json.fbid = fbid;
       var msid = getStored('_uetmsclkid') || getCookie('MUID'); if (msid && !json.msid) json.msid = msid;
@@ -941,9 +1096,15 @@
       }
       if (cfg.release || ds.release) json.rv = cfg.release || ds.release;
 
-      // 9) Enrich `params` with stored component attribution & active experiments
+      // 10) Enrich `params` with reused sessionVars, stored component attribution & active experiments
       var componentsSnap = getComponentsSnapshot();
-      var extraParams = Object.assign({}, json.params || {});
+      var extraParams = {};
+      Object.keys(sessionVars).forEach(function (k) {
+        if (!SENSITIVE_PARAM_DENYLIST[k] && sessionVars[k] != null && sessionVars[k] !== '') {
+          extraParams[k] = sessionVars[k];
+        }
+      });
+      Object.assign(extraParams, json.params || {});
       if (effectiveCid) {
         extraParams.cid = String(effectiveCid);
         extraParams.component_id = String(effectiveCid);
@@ -1507,6 +1668,8 @@
   track.rememberComponent = rememberComponent;
   track.getComponents = getComponentsSnapshot;
   track.getComponentId = getPrimaryComponentId;
+  track.getSessionVars = loadSessionVars;
+  track.setSessionVars = saveSessionVars;
   track.observeImpression = observeViewportImpression;
   track.resetPageEngagement = resetPageEngagement;
   track.flushPageEngagement = flushPageEngagement;
@@ -1535,6 +1698,8 @@
     rememberComponent: rememberComponent,
     getComponents: getComponentsSnapshot,
     getComponentId: getPrimaryComponentId,
+    getSessionVars: loadSessionVars,
+    setSessionVars: saveSessionVars,
     resetPageEngagement: resetPageEngagement,
     flushPageEngagement: flushPageEngagement,
     getTrackerUrl: track.getTrackerUrl,
