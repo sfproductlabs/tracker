@@ -26,6 +26,8 @@ import (
 	"math/rand"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 )
 
 // cdnComponentArm is one variant arm in the CDN component registry.
@@ -148,7 +150,7 @@ func componentsResolveHandler(w http.ResponseWriter, r *http.Request) {
 
 		// Only sample if we have >=2 arms and a xid.
 		if c.XID != "" && len(arms) >= 2 {
-			// Sticky: honor an existing _sfpl_cmp_<cid> cookie if present + valid.
+			// 1) Sticky: honor an existing _sfpl_cmp_<cid> cookie if present + valid.
 			stickyArm := readStickyCookie(r, cid)
 			if stickyArm != "" {
 				if _, exists := arms[stickyArm]; exists {
@@ -156,16 +158,33 @@ func componentsResolveHandler(w http.ResponseWriter, r *http.Request) {
 					mode = "sticky"
 					decisionID = stableDecisionID(vid, cid, stickyArm)
 					setStickyCookie(w, r, cid, stickyArm)
+					if vid != "" {
+						vidDecisionSet(vid, cid, stickyArm, decisionID)
+					}
+					continue
 				}
 			}
-			if mode == "canonical" {
-				// Thompson sample from posteriors (fallback: uniform weights).
-				sampleArm := thompsonSample(c, arms)
-				if sampleArm != "" {
-					chosenArm = sampleArm
-					mode = "thompson_sampling"
-					decisionID = randomHex16()
-					setStickyCookie(w, r, cid, chosenArm)
+			// 2) Server-side vid sticky cache (for SSR calls without browser cookies).
+			if vid != "" {
+				if cachedArm, cachedDec, ok := vidDecisionGet(vid, cid); ok {
+					if _, exists := arms[cachedArm]; exists {
+						chosenArm = cachedArm
+						mode = "vid_sticky"
+						decisionID = cachedDec
+						setStickyCookie(w, r, cid, cachedArm)
+						continue
+					}
+				}
+			}
+			// 3) Thompson sample from posteriors (fallback: uniform weights).
+			sampleArm := thompsonSample(c, arms)
+			if sampleArm != "" {
+				chosenArm = sampleArm
+				mode = "thompson_sampling"
+				decisionID = randomHex16()
+				setStickyCookie(w, r, cid, chosenArm)
+				if vid != "" {
+					vidDecisionSet(vid, cid, chosenArm, decisionID)
 				}
 			}
 		}
@@ -322,6 +341,58 @@ func stableDecisionID(vid, cid, arm string) string {
 		h *= 16777619
 	}
 	return fmt.Sprintf("%08x", h)
+}
+
+// ---- vid-based sticky decision cache (server-side) --------------------------
+// When the caller provides a `vid` (e.g. from a first-party cookie), we cache
+// the Thompson-sampled arm in memory so that repeated SSR requests for the same
+// visitor always resolve to the same arm — even if the browser-side `_sfpl_cmp`
+// cookie is absent (e.g. server-to-server calls from the CMS/SSR layer).
+
+type vidDecision struct {
+	armID       string
+	decisionID  string
+	expiresAt   time.Time
+}
+
+var (
+	vidDecisionMu sync.RWMutex
+	vidDecisions  = make(map[string]vidDecision) // key: vid|cid
+)
+
+const vidDecisionTTL = 30 * 24 * time.Hour // 30 days
+
+func vidDecisionKey(vid, cid string) string {
+	return vid + "|" + cid
+}
+
+func vidDecisionGet(vid, cid string) (string, string, bool) {
+	vidDecisionMu.RLock()
+	defer vidDecisionMu.RUnlock()
+	d, ok := vidDecisions[vidDecisionKey(vid, cid)]
+	if !ok || time.Now().After(d.expiresAt) {
+		return "", "", false
+	}
+	return d.armID, d.decisionID, true
+}
+
+func vidDecisionSet(vid, cid, armID, decisionID string) {
+	vidDecisionMu.Lock()
+	defer vidDecisionMu.Unlock()
+	// Evict expired entries (amortized: only when map grows large)
+	if len(vidDecisions) > 100000 {
+		now := time.Now()
+		for k, v := range vidDecisions {
+			if now.After(v.expiresAt) {
+				delete(vidDecisions, k)
+			}
+		}
+	}
+	vidDecisions[vidDecisionKey(vid, cid)] = vidDecision{
+		armID:      armID,
+		decisionID: decisionID,
+		expiresAt:  time.Now().Add(vidDecisionTTL),
+	}
 }
 
 func randomHex8() string  { return randomHexN(8) }
