@@ -25,6 +25,7 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -313,8 +314,12 @@ func readStickyCookie(r *http.Request, cid string) string {
 	if err != nil || c.Value == "" {
 		return ""
 	}
-	// Cookie format: cid:arm;cid2:arm2;...
-	for _, pair := range strings.Split(c.Value, ";") {
+	rawVal := c.Value
+	if decoded, decErr := url.QueryUnescape(rawVal); decErr == nil {
+		rawVal = decoded
+	}
+	// Cookie format: cid:arm;cid2:arm2;... (URL-encoded by cmp.js / setStickyCookie)
+	for _, pair := range strings.Split(rawVal, ";") {
 		parts := strings.SplitN(pair, ":", 2)
 		if len(parts) == 2 && parts[0] == cid {
 			return parts[1]
@@ -326,10 +331,16 @@ func readStickyCookie(r *http.Request, cid string) string {
 func setStickyCookie(w http.ResponseWriter, r *http.Request, cid, arm string) {
 	// Merge into existing `_sfpl_cmp` cookie (`cid:arm;cid2:arm2`) so multiple
 	// components across pages preserve sticky assignment simultaneously.
+	// URL-encode `;` and `:` (matching `encodeURIComponent` in `cmp.js`) so Go's
+	// `net/http.SetCookie` never strips `;` as an invalid RFC 6265 cookie byte.
 	pairs := make([]string, 0, 8)
 	if r != nil {
 		if c, err := r.Cookie(componentsCookieName); err == nil && c.Value != "" {
-			for _, pair := range strings.Split(c.Value, ";") {
+			rawVal := c.Value
+			if decoded, decErr := url.QueryUnescape(rawVal); decErr == nil {
+				rawVal = decoded
+			}
+			for _, pair := range strings.Split(rawVal, ";") {
 				parts := strings.SplitN(pair, ":", 2)
 				if len(parts) == 2 && parts[0] != "" && parts[0] != cid {
 					pairs = append(pairs, parts[0]+":"+parts[1])
@@ -341,9 +352,10 @@ func setStickyCookie(w http.ResponseWriter, r *http.Request, cid, arm string) {
 		pairs = pairs[len(pairs)-7:]
 	}
 	pairs = append(pairs, fmt.Sprintf("%s:%s", cid, arm))
+	encoded := strings.ReplaceAll(url.QueryEscape(strings.Join(pairs, ";")), "+", "%20")
 	http.SetCookie(w, &http.Cookie{
 		Name:     componentsCookieName,
-		Value:    strings.Join(pairs, ";"),
+		Value:    encoded,
 		Path:     "/",
 		MaxAge:   30 * 24 * 3600,
 		HttpOnly: false,
