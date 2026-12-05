@@ -161,30 +161,48 @@ func componentsResolveHandler(w http.ResponseWriter, r *http.Request) {
 					if vid != "" {
 						vidDecisionSet(vid, cid, stickyArm, decisionID)
 					}
-					continue
+				} else {
+					// Sticky arm no longer exists — fall through to re-sample
+					sampleArm := thompsonSample(c, arms)
+					if sampleArm != "" {
+						chosenArm = sampleArm
+						mode = "thompson_sampling"
+						decisionID = randomHex16()
+						setStickyCookie(w, r, cid, chosenArm)
+						if vid != "" {
+							vidDecisionSet(vid, cid, chosenArm, decisionID)
+						}
+					}
 				}
-			}
-			// 2) Server-side vid sticky cache (for SSR calls without browser cookies).
-			if vid != "" {
+			} else if vid != "" {
+				// 2) Server-side vid sticky cache (for SSR calls without browser cookies).
 				if cachedArm, cachedDec, ok := vidDecisionGet(vid, cid); ok {
 					if _, exists := arms[cachedArm]; exists {
 						chosenArm = cachedArm
 						mode = "vid_sticky"
 						decisionID = cachedDec
 						setStickyCookie(w, r, cid, cachedArm)
-						continue
+					} else {
+						// Cached arm no longer exists — re-sample
+						sampleArm := thompsonSample(c, arms)
+						if sampleArm != "" {
+							chosenArm = sampleArm
+							mode = "thompson_sampling"
+							decisionID = randomHex16()
+							setStickyCookie(w, r, cid, chosenArm)
+							vidDecisionSet(vid, cid, chosenArm, decisionID)
+						}
 					}
-				}
-			}
-			// 3) Thompson sample from posteriors (fallback: uniform weights).
-			sampleArm := thompsonSample(c, arms)
-			if sampleArm != "" {
-				chosenArm = sampleArm
-				mode = "thompson_sampling"
-				decisionID = randomHex16()
-				setStickyCookie(w, r, cid, chosenArm)
-				if vid != "" {
-					vidDecisionSet(vid, cid, chosenArm, decisionID)
+				} else {
+					// 3) Thompson sample from posteriors (fallback: uniform weights).
+					sampleArm := thompsonSample(c, arms)
+					if sampleArm != "" {
+						chosenArm = sampleArm
+						mode = "thompson_sampling"
+						decisionID = randomHex16()
+						setStickyCookie(w, r, cid, chosenArm)
+						vidDecisionSet(vid, cid, chosenArm, decisionID)
+					}
 				}
 			}
 		}
